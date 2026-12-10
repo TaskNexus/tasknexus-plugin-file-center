@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import io
 from pathlib import Path
+import socket
 import tempfile
+import threading
 from unittest.mock import MagicMock, patch
 import zipfile
 
@@ -92,7 +94,15 @@ class FileCenterDriverTests(TestCase):
         uploaded_chunks: list[bytes] = []
 
         def fake_put(url, data=None, **kwargs):
-            if data is not None:
+            if hasattr(data, "read"):
+                while True:
+                    chunk = data.read(1024)
+                    if not chunk:
+                        break
+                    uploaded_chunks.append(chunk)
+            elif isinstance(data, (bytes, bytearray)):
+                uploaded_chunks.append(bytes(data))
+            elif data is not None:
                 uploaded_chunks.extend(list(data))
             return mock_put_resp
 
@@ -113,6 +123,89 @@ class FileCenterDriverTests(TestCase):
         with patch("tasknexus_file_center.drivers.dufs.requests.delete", return_value=mock_del_resp) as mock_del:
             driver.delete("autotest/b.txt")
             mock_del.assert_called_once()
+
+    def test_dufs_upload_wire_headers_avoid_conflicting_framing(self) -> None:
+        def capture_put_request(invoke_upload) -> str:
+            server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            server.bind(("127.0.0.1", 0))
+            port = server.getsockname()[1]
+            server.listen(1)
+            captured: list[bytes] = []
+
+            def accept_once() -> None:
+                conn, _ = server.accept()
+                conn.settimeout(2.0)
+                buffer = bytearray()
+                try:
+                    while b"\r\n\r\n" not in buffer:
+                        piece = conn.recv(4096)
+                        if not piece:
+                            break
+                        buffer.extend(piece)
+                    header_end = buffer.index(b"\r\n\r\n") + 4
+                    headers_text = bytes(buffer[:header_end]).decode("latin1")
+                    headers_lower = headers_text.lower()
+                    if "transfer-encoding: chunked" in headers_lower:
+                        while b"\r\n0\r\n\r\n" not in buffer[header_end:] and not bytes(buffer[header_end:]).startswith(b"0\r\n\r\n"):
+                            piece = conn.recv(4096)
+                            if not piece:
+                                break
+                            buffer.extend(piece)
+                    else:
+                        content_length = 0
+                        for line in headers_text.split("\r\n"):
+                            if line.lower().startswith("content-length:"):
+                                content_length = int(line.split(":", 1)[1].strip())
+                        while len(buffer) - header_end < content_length:
+                            piece = conn.recv(4096)
+                            if not piece:
+                                break
+                            buffer.extend(piece)
+                    captured.append(bytes(buffer))
+                    conn.sendall(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                finally:
+                    conn.close()
+                    server.close()
+
+            worker = threading.Thread(target=accept_once, daemon=True)
+            worker.start()
+            driver = DufsDriver(f"http://127.0.0.1:{port}/")
+            invoke_upload(driver)
+            worker.join(timeout=5.0)
+            return captured[0].decode("latin1")
+
+        sized_raw = capture_put_request(
+            lambda drv: self.assertEqual(
+                drv.upload_bytes("autotest/runs/1/launch.png", b"pngdata", content_type="image/png"),
+                7,
+            )
+        )
+        sized_head, sized_body = sized_raw.split("\r\n\r\n", 1)
+        self.assertIn("content-length: 7", sized_head.lower())
+        self.assertNotIn("transfer-encoding:", sized_head.lower())
+        self.assertEqual(sized_body, "pngdata")
+
+        empty_raw = capture_put_request(
+            lambda drv: self.assertEqual(
+                drv.upload_bytes("autotest/runs/1/empty.bin", b"", content_type="application/octet-stream"),
+                0,
+            )
+        )
+        empty_head, empty_body = empty_raw.split("\r\n\r\n", 1)
+        self.assertIn("content-length: 0", empty_head.lower())
+        self.assertNotIn("transfer-encoding:", empty_head.lower())
+        self.assertEqual(empty_body, "")
+
+        chunked_raw = capture_put_request(
+            lambda drv: self.assertEqual(
+                drv.upload_stream("autotest/runs/1/stream.bin", io.BytesIO(b"hello"), size_bytes=None),
+                5,
+            )
+        )
+        chunked_head, chunked_body = chunked_raw.split("\r\n\r\n", 1)
+        self.assertIn("transfer-encoding: chunked", chunked_head.lower())
+        self.assertNotIn("content-length:", chunked_head.lower())
+        self.assertEqual(chunked_body, "5\r\nhello\r\n0\r\n\r\n")
 
 
 class FileCenterApiAndServiceTests(TestCase):

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tasknexus-plugin-file-center"
-version = "1.0.0"
+version = "1.0.1"
 description = "TaskNexus File Center plugin for LAN file servers (dufs, SFTP, local) and cross-plugin artifact storage"
 requires-python = ">=3.11"
 dependencies = []

@@ -22,6 +22,23 @@ STREAM_TIMEOUT_SECONDS = 600
 STREAM_CHUNK_SIZE = 256 * 1024
 
 
+class _SizedUploadStream:
+    def __init__(self, stream: BinaryIO, total_bytes: int) -> None:
+        self._stream = stream
+        self._total_bytes = total_bytes
+        self.written = 0
+
+    def __len__(self) -> int:
+        return self._total_bytes
+
+    def read(self, size: int = -1) -> bytes:
+        chunk_size = STREAM_CHUNK_SIZE if size is None or size < 0 else size
+        chunk = self._stream.read(chunk_size)
+        if chunk:
+            self.written += len(chunk)
+        return chunk
+
+
 class DufsDriver(FileDriver):
     def __init__(
         self,
@@ -167,24 +184,31 @@ class DufsDriver(FileDriver):
         headers: dict[str, str] = {}
         if content_type:
             headers["Content-Type"] = content_type
-        if size_bytes is not None and size_bytes >= 0:
-            headers["Content-Length"] = str(size_bytes)
 
+        sized_stream: _SizedUploadStream | None = None
         written = 0
 
-        def body_chunks() -> Iterator[bytes]:
-            nonlocal written
-            while True:
-                chunk = stream.read(STREAM_CHUNK_SIZE)
-                if not chunk:
-                    break
-                written += len(chunk)
-                yield chunk
+        if size_bytes == 0:
+            body: bytes | _SizedUploadStream | Iterator[bytes] = b""
+        elif size_bytes is not None and size_bytes > 0:
+            sized_stream = _SizedUploadStream(stream, size_bytes)
+            body = sized_stream
+        else:
+            def body_chunks() -> Iterator[bytes]:
+                nonlocal written
+                while True:
+                    chunk = stream.read(STREAM_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    yield chunk
+
+            body = body_chunks()
 
         try:
             response = requests.put(
                 url,
-                data=body_chunks(),
+                data=body,
                 headers=headers,
                 auth=self._auth_tuple(),
                 timeout=STREAM_TIMEOUT_SECONDS,
@@ -192,7 +216,7 @@ class DufsDriver(FileDriver):
         except requests.RequestException as error:
             raise FileCenterError(f"上传文件到 {clean_path} 失败：{error}", 502) from error
         self._raise_for_response(response, "上传文件")
-        return written
+        return sized_stream.written if sized_stream is not None else written
 
     def download_stream(self, path: str, *, archive: bool = False) -> FileStreamResponse:
         clean_path = normalize_relative_path(path, allow_root=archive)
