@@ -183,7 +183,7 @@ export function FileSourcesSettingsPanel(_props: PluginGeneralSettingsSectionPro
               <div className="flex min-w-0 flex-col gap-1">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-text-primary system-sm-semibold">{source.name}</span>
-                  <code className="code-xs-regular text-text-tertiary">{source.slug}</code>
+                  <span className="system-xs-regular text-text-tertiary">{source.slug}</span>
                   <Badge tone="blue">{source.driver.toUpperCase()}</Badge>
                   {source.is_default && <Badge tone="green">默认源</Badge>}
                   {!source.enabled && <Badge tone="gray">已停用</Badge>}
@@ -191,16 +191,16 @@ export function FileSourcesSettingsPanel(_props: PluginGeneralSettingsSectionPro
                   {source.allow_delete && <Badge>可删</Badge>}
                 </div>
                 <div className="flex flex-wrap items-center gap-2 text-text-tertiary system-xs-regular">
-                  <code className="code-xs-regular text-text-secondary">
+                  <span className="system-xs-regular text-text-secondary">
                     {source.driver === 'dufs'
                       ? source.base_url
                       : source.driver === 'sftp'
                         ? `sftp://${source.username ? `${source.username}@` : ''}${source.host}:${source.port}${source.root_path}`
                         : source.root_path}
-                  </code>
+                  </span>
                   {source.public_url_prefix && (
                     <span>
-                      直链前缀：<code className="code-xs-regular">{source.public_url_prefix}</code>
+                      直链前缀：<span className="system-xs-regular">{source.public_url_prefix}</span>
                     </span>
                   )}
                 </div>

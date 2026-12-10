@@ -1,7 +1,7 @@
 {
   "id": "file_center",
   "name": "文件中心",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "局域网文件服务器统一管理与存储底座：支持 dufs/WebDAV（如 dl.gem.io）、SFTP 与本地目录多源管理，提供浏览、搜索、上传、下载、打包、在线编辑、重命名与删除及审计日志，并向自动化测试等插件提供 file_center.storage 跨插件存储服务。",
   "author": "TaskNexus",
   "homepage": "https://github.com/TaskNexus/tasknexus-plugin-file-center",

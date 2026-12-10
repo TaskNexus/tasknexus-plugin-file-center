@@ -57,7 +57,7 @@ export function FileUploadDialog({
       title="上传文件"
       description={
         <span>
-          目标目录：<code className="code-xs-regular">/{currentPath || ''}</code>
+          目标目录：<span className="system-xs-regular">/{currentPath || ''}</span>
         </span>
       }
       footer={

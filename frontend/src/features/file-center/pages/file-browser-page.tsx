@@ -227,7 +227,7 @@ export default function FileBrowserPage() {
             </div>
             {activeSource.public_url_prefix && (
               <Badge tone="blue">
-                <code className="code-xs-regular">{activeSource.public_url_prefix}</code>
+                <span className="system-xs-regular">{activeSource.public_url_prefix}</span>
               </Badge>
             )}
           </div>
@@ -299,7 +299,7 @@ export default function FileBrowserPage() {
                   <button
                     type="button"
                     onClick={() => navigateTo(target)}
-                    className="cursor-pointer rounded px-1.5 py-0.5 code-xs-regular hover:bg-state-base-hover hover:text-text-primary"
+                    className="cursor-pointer rounded px-1.5 py-0.5 system-xs-regular hover:bg-state-base-hover hover:text-text-primary"
                   >
                     {segment}
                   </button>
@@ -371,7 +371,7 @@ export default function FileBrowserPage() {
                         setPreviewEntry(entry)
                       }
                     }}
-                    className="cursor-pointer truncate text-left text-text-primary code-sm-regular hover:text-text-accent hover:underline"
+                    className="cursor-pointer truncate text-left text-text-primary system-sm-regular hover:text-text-accent hover:underline"
                   >
                     {entry.name}
                   </button>
@@ -523,7 +523,7 @@ export default function FileBrowserPage() {
       >
         <div className="flex flex-col gap-3">
           <div className="text-text-tertiary system-xs-regular">
-            源路径：<code className="code-xs-regular text-text-secondary">/{moveTarget?.path}</code>
+            源路径：<span className="system-xs-regular text-text-secondary">/{moveTarget?.path}</span>
           </div>
           <Field label="目标相对路径">
             <Input
@@ -558,9 +558,9 @@ export default function FileBrowserPage() {
                   <div className="flex flex-wrap items-center gap-2">
                     <Badge tone={log.succeeded ? 'green' : 'red'}>{log.action.toUpperCase()}</Badge>
                     <span className="text-text-primary system-xs-medium">{log.operator_name}</span>
-                    <code className="code-xs-regular text-text-secondary">/{log.path}</code>
+                    <span className="system-xs-regular text-text-secondary">/{log.path}</span>
                     {log.target_path && (
-                      <code className="code-xs-regular text-text-accent">-&gt; /{log.target_path}</code>
+                      <span className="system-xs-regular text-text-accent">-&gt; /{log.target_path}</span>
                     )}
                   </div>
                   {log.error_message && (

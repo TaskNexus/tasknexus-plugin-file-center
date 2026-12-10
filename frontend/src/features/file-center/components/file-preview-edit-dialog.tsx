@@ -15,15 +15,11 @@ export type FilePreviewKind = 'image' | 'html' | 'text' | 'perfetto' | 'binary'
 const IMAGE_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg'])
 const HTML_EXTENSIONS = new Set(['html', 'htm'])
 const PERFETTO_EXTENSIONS = new Set(['perfetto-trace', 'pftrace'])
-const TEXT_EXTENSIONS = new Set([
-  'txt',
-  'log',
+const CODE_EXTENSIONS = new Set([
   'json',
   'yaml',
   'yml',
   'xml',
-  'csv',
-  'md',
   'ini',
   'cfg',
   'conf',
@@ -36,6 +32,13 @@ const TEXT_EXTENSIONS = new Set([
   'tsx',
   'js',
   'css',
+])
+const TEXT_EXTENSIONS = new Set([
+  'txt',
+  'log',
+  'csv',
+  'md',
+  ...CODE_EXTENSIONS,
 ])
 
 function extractExtension(name: string): string {
@@ -218,7 +221,7 @@ export function FilePreviewEditDialog({
         entry ? (
           <span className="inline-flex flex-wrap items-center gap-2">
             <Badge>{kind}</Badge>
-            <code className="code-xs-regular text-text-secondary">/{entry.path}</code>
+            <span className="system-xs-regular text-text-secondary">/{entry.path}</span>
             <span>·</span>
             <span>{formatFileSize(entry.size)}</span>
           </span>
@@ -310,7 +313,7 @@ export function FilePreviewEditDialog({
 
       {!loading && !loadError && kind === 'text' && (
         <Textarea
-          mono
+          mono={entry ? CODE_EXTENSIONS.has(extractExtension(entry.name)) : false}
           rows={22}
           value={textContent}
           readOnly={!canWrite}
@@ -322,7 +325,7 @@ export function FilePreviewEditDialog({
       {!loading && !loadError && kind === 'perfetto' && (
         <div className="flex flex-col gap-3 rounded-xl border border-divider-subtle bg-background-section/50 p-5 text-text-secondary system-sm-regular">
           <span>
-            该文件为 Perfetto 性能追踪数据（<code className="code-xs-regular">{entry?.name}</code>，
+            该文件为 Perfetto 性能追踪数据（<span className="system-xs-regular">{entry?.name}</span>，
             {formatFileSize(entry?.size ?? 0)}）。
           </span>
           <span>可点击下方「在 Perfetto UI 打开」直接分析，或「下载文件」保存到本地打开。</span>
