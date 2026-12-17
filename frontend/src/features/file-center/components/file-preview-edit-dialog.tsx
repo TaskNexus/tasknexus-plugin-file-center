@@ -5,6 +5,7 @@ import {
   Dialog,
   Loading,
   Textarea,
+  copyToClipboard,
   errorMessage,
   toast,
 } from '@tasknexus/plugin-sdk'
@@ -255,8 +256,10 @@ export function FilePreviewEditDialog({
                 size="small"
                 variant="secondary"
                 onClick={() => {
-                  void navigator.clipboard.writeText(entry.public_url)
-                  toast.success('已复制内网直链')
+                  void copyToClipboard(entry.public_url).then(
+                    () => toast.success('已复制内网直链'),
+                    () => toast.error('复制失败，请手动复制'),
+                  )
                 }}
               >
                 <span className="icon-[ri--link] size-3.5" />

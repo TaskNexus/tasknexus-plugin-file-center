@@ -13,6 +13,7 @@ import {
   Panel,
   Select,
   confirm,
+  copyToClipboard,
   errorMessage,
   formatDateTime,
   toast,
@@ -405,8 +406,10 @@ export default function FileBrowserPage() {
                         size="small"
                         variant="ghost"
                         onClick={() => {
-                          void navigator.clipboard.writeText(entry.public_url)
-                          toast.success('已复制内网直链')
+                          void copyToClipboard(entry.public_url).then(
+                            () => toast.success('已复制内网直链'),
+                            () => toast.error('复制失败，请手动复制'),
+                          )
                         }}
                       >
                         复制直链
