@@ -1,4 +1,9 @@
-import { createElement, type InputHTMLAttributes, type ReactNode, type TextareaHTMLAttributes } from 'react'
+import {
+  createElement,
+  type InputHTMLAttributes,
+  type ReactNode,
+  type TextareaHTMLAttributes,
+} from 'react'
 
 export function definePlugin<T>(plugin: T): T {
   return plugin
@@ -36,16 +41,31 @@ export function Badge({ children }: { children?: ReactNode }) {
   return createElement('span', null, children)
 }
 
+export function StatusDot() {
+  return createElement('span')
+}
+
 export function Button({
   children,
   onClick,
   disabled,
+  loading,
 }: {
   children?: ReactNode
   onClick?: () => void
   disabled?: boolean
+  loading?: boolean
 }) {
-  return createElement('button', { type: 'button', disabled, onClick }, children)
+  return createElement(
+    'button',
+    {
+      type: 'button',
+      disabled: Boolean(disabled || loading),
+      'data-loading': loading ? 'true' : 'false',
+      onClick,
+    },
+    children,
+  )
 }
 
 export function Card({ children }: { children?: ReactNode }) {
@@ -68,12 +88,30 @@ export function Loading({ label }: { label?: string }) {
   return createElement('div', null, label)
 }
 
-export function EmptyState({ title }: { title: string; icon?: string; description?: string }) {
-  return createElement('div', null, title)
+export function EmptyState({
+  title,
+  description,
+  action,
+}: {
+  title: ReactNode
+  icon?: string
+  description?: ReactNode
+  action?: ReactNode
+}) {
+  return createElement('div', null, createElement('div', null, title), description, action)
 }
 
-export function Field({ label, children }: { label: string; children?: ReactNode }) {
-  return createElement('label', null, createElement('span', null, label), children)
+export function Field({
+  label,
+  hint,
+  children,
+}: {
+  label?: ReactNode
+  hint?: ReactNode
+  required?: boolean
+  children?: ReactNode
+}) {
+  return createElement('label', null, createElement('span', null, label), children, hint)
 }
 
 export function Input(props: InputHTMLAttributes<HTMLInputElement>) {
@@ -100,11 +138,19 @@ export function Select({
       value,
       onChange: (event: { target: { value: string } }) => onChange(event.target.value),
     },
-    options.map((option) => createElement('option', { key: option.value, value: option.value }, option.label)),
+    options.map((option) =>
+      createElement('option', { key: option.value, value: option.value }, option.label),
+    ),
   )
 }
 
-export function Switch({ checked, onChange }: { checked: boolean; onChange: (checked: boolean) => void }) {
+export function Switch({
+  checked,
+  onChange,
+}: {
+  checked: boolean
+  onChange: (checked: boolean) => void
+}) {
   return createElement('input', {
     type: 'checkbox',
     checked,
@@ -116,14 +162,158 @@ export function Dialog({
   open,
   title,
   children,
+  footer,
 }: {
   open: boolean
   title: string
   onOpenChange: (open: boolean) => void
   children?: ReactNode
+  footer?: ReactNode
 }) {
   if (!open) return null
-  return createElement('div', { role: 'dialog', 'aria-label': title }, createElement('h2', null, title), children)
+  return createElement(
+    'div',
+    { role: 'dialog', 'aria-label': title },
+    createElement('h2', null, title),
+    children,
+    footer,
+  )
+}
+
+export function Drawer({
+  open,
+  title,
+  description,
+  children,
+  footer,
+}: {
+  open: boolean
+  title?: ReactNode
+  description?: ReactNode
+  children?: ReactNode
+  footer?: ReactNode
+}) {
+  if (!open) return null
+  return createElement(
+    'div',
+    { role: 'dialog', 'aria-label': typeof title === 'string' ? title : undefined },
+    createElement('h2', null, title),
+    description,
+    children,
+    footer,
+  )
+}
+
+export function SettingSwitch({
+  title,
+  description,
+  checked,
+  disabled,
+  onChange,
+}: {
+  title: ReactNode
+  description?: ReactNode
+  checked: boolean
+  disabled?: boolean
+  onChange: (checked: boolean) => void
+}) {
+  return createElement(
+    'label',
+    null,
+    createElement('span', null, title),
+    description,
+    createElement('input', {
+      type: 'checkbox',
+      checked,
+      disabled,
+      onChange: (event: { target: { checked: boolean } }) => onChange(event.target.checked),
+    }),
+  )
+}
+
+export function SecretField({
+  label,
+  value,
+  configured,
+  placeholder,
+  onChange,
+}: {
+  label: string
+  value: string
+  configured?: boolean
+  placeholder?: string
+  onChange: (value: string) => void
+}) {
+  return createElement(
+    'label',
+    null,
+    createElement('span', null, label),
+    configured ? createElement('span', null, 'configured') : null,
+    createElement('input', {
+      type: 'password',
+      value,
+      placeholder,
+      onChange: (event: { target: { value: string } }) => onChange(event.target.value),
+    }),
+  )
+}
+
+export function ResourceToolbar({
+  search,
+  onSearchChange,
+  searchPlaceholder,
+  filters,
+  summary,
+  actions,
+}: {
+  search?: string
+  onSearchChange?: (value: string) => void
+  searchPlaceholder?: string
+  filters?: ReactNode
+  summary?: ReactNode
+  actions?: ReactNode
+}) {
+  return createElement(
+    'div',
+    null,
+    onSearchChange
+      ? createElement('input', {
+          value: search ?? '',
+          placeholder: searchPlaceholder,
+          onChange: (event: { target: { value: string } }) => onSearchChange(event.target.value),
+        })
+      : null,
+    filters,
+    summary,
+    actions,
+  )
+}
+
+export function SettingsQueryGuard({
+  isLoading,
+  isError,
+  errorTitle,
+  onRetry,
+  children,
+}: {
+  isLoading: boolean
+  isError: boolean
+  errorTitle?: ReactNode
+  onRetry?: () => void
+  children: ReactNode
+}) {
+  if (isLoading) {
+    return createElement('div', null, 'loading')
+  }
+  if (isError) {
+    return createElement(
+      'div',
+      { role: 'alert' },
+      errorTitle,
+      onRetry ? createElement('button', { type: 'button', onClick: onRetry }, 'retry') : null,
+    )
+  }
+  return createElement('div', null, children)
 }
 
 export async function confirm(): Promise<boolean> {

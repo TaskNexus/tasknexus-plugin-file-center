@@ -1,12 +1,17 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import i18next from 'i18next'
+import { initReactI18next } from 'react-i18next'
 import { MemoryRouter } from 'react-router'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
+import * as pluginSdk from '@tasknexus/plugin-sdk'
 import {
   FilePreviewEditDialog,
   classifyFilePreviewKind,
 } from './components/file-preview-edit-dialog'
 import FileBrowserPage from './pages/file-browser-page'
+import { FileSourcesSettingsPanel } from '@/features/settings/file-sources-settings'
+import { fileCenterLocale, fileCenterSettingsLocale } from '@/locales'
 import {
   fileCenterApi,
   formatFileSize,
@@ -47,6 +52,20 @@ function makeEntry(name: string, overrides?: Partial<FileEntryItem>): FileEntryI
     ...overrides,
   }
 }
+
+beforeAll(async () => {
+  await i18next.use(initReactI18next).init({
+    lng: 'zh',
+    fallbackLng: 'zh',
+    resources: {
+      zh: {
+        fileCenter: fileCenterLocale.zh,
+        fileCenterSettings: fileCenterSettingsLocale.zh,
+      },
+    },
+    interpolation: { escapeValue: false },
+  })
+})
 
 afterEach(() => {
   cleanup()
@@ -254,6 +273,114 @@ describe('FileBrowserPage pagination', () => {
         page: 1,
         pageSize: 100,
       })
+    })
+  })
+})
+
+describe('FileSourcesSettingsPanel', () => {
+  it('filters by driver, validates drawer fields, tracks per-card test loading, and confirms deletes', async () => {
+    const sftpSource: FileSourceItem = {
+      ...sampleSource,
+      id: 2,
+      name: '构建机 SFTP',
+      slug: 'build-sftp',
+      driver: 'sftp',
+      base_url: '',
+      host: '192.168.10.20',
+      port: 22,
+      username: 'builder',
+      has_secret: true,
+      public_url_prefix: '',
+      is_default: false,
+    }
+
+    vi.spyOn(fileCenterApi, 'listSources').mockResolvedValue([sampleSource, sftpSource])
+    const confirmSpy = vi.spyOn(pluginSdk, 'confirm').mockResolvedValue(true)
+    const deleteSpy = vi.spyOn(fileCenterApi, 'deleteSource').mockResolvedValue()
+    const createSpy = vi.spyOn(fileCenterApi, 'createSource').mockResolvedValue(sampleSource)
+
+    const deferredTest: {
+      resolve?: (value: Awaited<ReturnType<typeof fileCenterApi.testSource>>) => void
+    } = {}
+    vi.spyOn(fileCenterApi, 'testSource').mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          deferredTest.resolve = resolve
+        }),
+    )
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    })
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <FileSourcesSettingsPanel onDirtyChange={() => {}} />
+      </QueryClientProvider>,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText('内网文件服务 (dl.gem.io)')).toBeTruthy()
+      expect(screen.getByText('构建机 SFTP')).toBeTruthy()
+    })
+
+    const testButtons = screen.getAllByRole('button', { name: '测试连接' })
+    fireEvent.click(testButtons[0])
+
+    await waitFor(() => {
+      expect(testButtons[0].getAttribute('data-loading')).toBe('true')
+      expect(testButtons[1].getAttribute('data-loading')).toBe('false')
+    })
+
+    deferredTest.resolve?.({
+      ok: true,
+      driver: 'dufs',
+      capabilities: {
+        allow_upload: true,
+        allow_delete: true,
+        allow_search: true,
+        allow_archive: true,
+      },
+      item_count: 3,
+    })
+
+    await waitFor(() => {
+      expect(testButtons[0].getAttribute('data-loading')).toBe('false')
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: '新增文件源' }))
+    const saveButton = screen.getByRole('button', { name: '保存' })
+    expect((saveButton as HTMLButtonElement).disabled).toBe(true)
+
+    fireEvent.change(screen.getByPlaceholderText('内网文件服务 (dl.gem.io)'), {
+      target: { value: '测试源' },
+    })
+    fireEvent.change(screen.getByPlaceholderText('dl-gem-io'), {
+      target: { value: 'test-dufs' },
+    })
+    expect((saveButton as HTMLButtonElement).disabled).toBe(true)
+
+    fireEvent.change(screen.getByPlaceholderText('http://dl.gem.io/'), {
+      target: { value: 'http://10.0.0.5/' },
+    })
+    expect((saveButton as HTMLButtonElement).disabled).toBe(false)
+    fireEvent.click(saveButton)
+
+    await waitFor(() => {
+      expect(createSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: '测试源',
+          slug: 'test-dufs',
+          driver: 'dufs',
+          base_url: 'http://10.0.0.5/',
+        }),
+      )
+    })
+
+    fireEvent.click(screen.getAllByRole('button', { name: '删除' })[0])
+    await waitFor(() => {
+      expect(confirmSpy).toHaveBeenCalledWith(expect.objectContaining({ destructive: true }))
+      expect(deleteSpy).toHaveBeenCalledWith(1)
     })
   })
 })
