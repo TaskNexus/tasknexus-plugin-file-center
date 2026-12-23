@@ -26,6 +26,8 @@ export const toast = {
   error: () => {},
 }
 
+export async function copyToClipboard(_text: string): Promise<void> {}
+
 export function usePermission(): boolean {
   return true
 }
@@ -126,4 +128,58 @@ export function Dialog({
 
 export async function confirm(): Promise<boolean> {
   return true
+}
+
+export function Pagination({
+  page,
+  pageSize,
+  total,
+  onChange,
+  pageSizeOptions = [10, 20, 50, 100],
+}: {
+  page: number
+  pageSize: number
+  total: number
+  onChange: (page: number, pageSize: number) => void
+  pageSizeOptions?: number[]
+  className?: string
+}) {
+  const pageCount = Math.max(1, Math.ceil(total / pageSize))
+  return createElement(
+    'nav',
+    { 'aria-label': '分页' },
+    createElement('span', null, `共 ${total} 条`),
+    createElement(
+      'button',
+      {
+        type: 'button',
+        'aria-label': '上一页',
+        disabled: page <= 1,
+        onClick: () => onChange(page - 1, pageSize),
+      },
+      '上一页',
+    ),
+    createElement('span', null, `${page}/${pageCount}`),
+    createElement(
+      'button',
+      {
+        type: 'button',
+        'aria-label': '下一页',
+        disabled: page >= pageCount,
+        onClick: () => onChange(page + 1, pageSize),
+      },
+      '下一页',
+    ),
+    createElement(
+      'select',
+      {
+        'aria-label': '每页条数',
+        value: String(pageSize),
+        onChange: (event: { target: { value: string } }) => onChange(1, Number(event.target.value)),
+      },
+      pageSizeOptions.map((size) =>
+        createElement('option', { key: size, value: String(size) }, `${size} 条/页`),
+      ),
+    ),
+  )
 }

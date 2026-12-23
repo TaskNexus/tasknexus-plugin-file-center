@@ -15,6 +15,9 @@ from .drivers.base import join_relative_path, normalize_relative_path
 from .models import FileAuditLog, FileSource
 from .serializers import FileAuditLogSerializer, FileSourceSerializer
 from .services import (
+    DEFAULT_ENTRIES_PAGE_SIZE,
+    paginate_entries,
+    parse_positive_int,
     record_audit_log,
     seed_default_dl_gem_source,
     serialize_file_entry,
@@ -102,6 +105,12 @@ class FileEntriesView(APIView):
         raw_path = request.query_params.get("path", "")
         search = request.query_params.get("search", "")
         try:
+            page = parse_positive_int(request.query_params.get("page"), 1, "页码")
+            page_size = parse_positive_int(
+                request.query_params.get("page_size"),
+                DEFAULT_ENTRIES_PAGE_SIZE,
+                "每页条数",
+            )
             source = _get_source(source_id)
             if not source.enabled:
                 raise FileCenterError("该文件源已停用。", 403)
@@ -109,12 +118,14 @@ class FileEntriesView(APIView):
             listing = driver.list_dir(raw_path, search=search)
         except FileCenterError as error:
             return _error_response(error)
+        page_entries, pagination = paginate_entries(listing["entries"], page, page_size)
         return Response(
             {
                 "source": FileSourceSerializer(source).data,
                 "path": listing["path"],
                 "capabilities": listing["capabilities"],
-                "entries": [serialize_file_entry(item) for item in listing["entries"]],
+                "entries": [serialize_file_entry(item) for item in page_entries],
+                "pagination": pagination,
             }
         )
 

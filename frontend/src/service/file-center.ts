@@ -58,12 +58,25 @@ export interface FileCapabilities {
   allow_archive: boolean
 }
 
+export interface FileListingPagination {
+  page: number
+  page_size: number
+  total: number
+  total_pages: number
+  has_next: boolean
+  has_previous: boolean
+}
+
 export interface FileListingResponse {
   source: FileSourceItem
   path: string
   capabilities: FileCapabilities
   entries: FileEntryItem[]
+  pagination: FileListingPagination
 }
+
+export const DEFAULT_FILE_PAGE_SIZE = 50
+export const FILE_PAGE_SIZE_OPTIONS = [20, 50, 100, 200]
 
 export interface FileSourceTestResult {
   ok: boolean
@@ -95,8 +108,14 @@ export interface FileAuditLogItem {
 export const fileCenterKeys = {
   all: ['file-center'] as const,
   sources: () => ['file-center', 'sources'] as const,
-  entries: (sourceId: number | string, path: string, search: string) =>
-    ['file-center', 'entries', String(sourceId), path, search] as const,
+  entriesScope: (sourceId: number | string) => ['file-center', 'entries', String(sourceId)] as const,
+  entries: (
+    sourceId: number | string,
+    path: string,
+    search: string,
+    page: number,
+    pageSize: number,
+  ) => ['file-center', 'entries', String(sourceId), path, search, page, pageSize] as const,
   auditLogs: (sourceId?: number | string) =>
     ['file-center', 'audit-logs', String(sourceId ?? 'all')] as const,
 }
@@ -145,9 +164,18 @@ export const fileCenterApi = {
     return data
   },
 
-  listEntries: async (sourceId: number, path: string, search = ''): Promise<FileListingResponse> => {
+  listEntries: async (
+    sourceId: number,
+    path: string,
+    options?: { search?: string; page?: number; pageSize?: number },
+  ): Promise<FileListingResponse> => {
     const { data } = await http.get<FileListingResponse>(`/api/file-center/sources/${sourceId}/entries/`, {
-      params: { path, search },
+      params: {
+        path,
+        search: options?.search ?? '',
+        page: options?.page ?? 1,
+        page_size: options?.pageSize ?? DEFAULT_FILE_PAGE_SIZE,
+      },
     })
     return data
   },

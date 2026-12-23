@@ -11,9 +11,11 @@ import {
 } from '@tasknexus/plugin-sdk'
 import { fileCenterApi, formatFileSize, type FileEntryItem } from '@/service/file-center'
 
-export type FilePreviewKind = 'image' | 'html' | 'text' | 'perfetto' | 'binary'
+export type FilePreviewKind = 'image' | 'video' | 'html' | 'text' | 'perfetto' | 'binary'
 
 const IMAGE_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg'])
+const VIDEO_EXTENSIONS = new Set(['mp4', 'webm', 'mov', 'm4v', 'ogg', 'ogv'])
+const MAX_PRIVATE_VIDEO_BLOB_BYTES = 50 * 1024 * 1024
 const HTML_EXTENSIONS = new Set(['html', 'htm'])
 const PERFETTO_EXTENSIONS = new Set(['perfetto-trace', 'pftrace'])
 const CODE_EXTENSIONS = new Set([
@@ -52,6 +54,7 @@ function extractExtension(name: string): string {
 export function classifyFilePreviewKind(entry: FileEntryItem): FilePreviewKind {
   const ext = extractExtension(entry.name)
   if (IMAGE_EXTENSIONS.has(ext) || entry.content_type.startsWith('image/')) return 'image'
+  if (VIDEO_EXTENSIONS.has(ext) || entry.content_type.startsWith('video/')) return 'video'
   if (HTML_EXTENSIONS.has(ext) || entry.content_type.includes('text/html')) return 'html'
   if (PERFETTO_EXTENSIONS.has(ext)) return 'perfetto'
   if (TEXT_EXTENSIONS.has(ext) || entry.content_type.startsWith('text/') || entry.content_type.includes('json')) {
@@ -114,12 +117,14 @@ export function FilePreviewEditDialog({
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
   const [loadError, setLoadError] = useState('')
+  const [videoError, setVideoError] = useState('')
   const [textContent, setTextContent] = useState('')
   const [initialText, setInitialText] = useState('')
   const [blob, setBlob] = useState<Blob | null>(null)
   const [objectUrl, setObjectUrl] = useState('')
 
   const kind: FilePreviewKind = entry ? classifyFilePreviewKind(entry) : 'binary'
+  const videoSrc = kind === 'video' ? entry?.public_url || objectUrl : ''
 
   useEffect(() => {
     if (!entry) {
@@ -128,6 +133,7 @@ export function FilePreviewEditDialog({
       setTextContent('')
       setInitialText('')
       setLoadError('')
+      setVideoError('')
       setLoading(false)
       return
     }
@@ -136,6 +142,7 @@ export function FilePreviewEditDialog({
     let createdUrl = ''
     setLoading(true)
     setLoadError('')
+    setVideoError('')
     setBlob(null)
     setObjectUrl('')
     setTextContent('')
@@ -149,6 +156,18 @@ export function FilePreviewEditDialog({
           if (!active) return
           setTextContent(result.content)
           setInitialText(result.content)
+        } else if (previewKind === 'video') {
+          if (!entry.public_url) {
+            if (entry.size > MAX_PRIVATE_VIDEO_BLOB_BYTES) {
+              setLoadError('当前文件源未配置直链前缀，且视频体积超过 50 MB，请配置公开访问前缀开启流式播放或下载后查看。')
+            } else {
+              const fetched = await fileCenterApi.fetchFileBlob(sourceId, entry.path, { inline: true })
+              if (!active) return
+              createdUrl = URL.createObjectURL(fetched)
+              setBlob(fetched)
+              setObjectUrl(createdUrl)
+            }
+          }
         } else if (previewKind === 'image' || previewKind === 'html') {
           const fetched = await fileCenterApi.fetchFileBlob(sourceId, entry.path, { inline: true })
           if (!active) return
@@ -251,6 +270,16 @@ export function FilePreviewEditDialog({
                 新标签页打开报告
               </Button>
             )}
+            {kind === 'video' && entry.public_url && (
+              <Button
+                size="small"
+                variant="secondary"
+                onClick={() => window.open(entry.public_url, '_blank', 'noopener,noreferrer')}
+              >
+                <span className="icon-[ri--external-link-line] size-3.5" />
+                新标签页播放
+              </Button>
+            )}
             {entry.public_url && (
               <Button
                 size="small"
@@ -302,6 +331,35 @@ export function FilePreviewEditDialog({
       {!loading && !loadError && kind === 'image' && objectUrl && (
         <div className="flex max-h-[65vh] items-center justify-center overflow-auto rounded-xl border border-divider-subtle bg-background-section/60 p-3">
           <img src={objectUrl} alt={entry?.name} className="max-h-[60vh] max-w-full rounded-lg object-contain" />
+        </div>
+      )}
+
+      {!loading && !loadError && kind === 'video' && videoError && (
+        <div className="rounded-xl border border-divider-subtle bg-background-section p-4 text-text-destructive system-sm-regular">
+          {videoError}
+        </div>
+      )}
+
+      {!loading && !loadError && kind === 'video' && !videoError && videoSrc && (
+        <div className="flex flex-col gap-2">
+          <div className="flex max-h-[65vh] items-center justify-center overflow-hidden rounded-xl border border-divider-subtle bg-black">
+            <video
+              key={videoSrc}
+              src={videoSrc}
+              controls
+              preload="metadata"
+              playsInline
+              onError={() =>
+                setVideoError('视频无法在当前浏览器播放（可能是编码格式不受支持或链接不可访问），请下载后使用本地播放器打开。')
+              }
+              className="max-h-[62vh] w-full object-contain"
+            />
+          </div>
+          {entry?.public_url && (
+            <div className="text-text-tertiary system-2xs-regular">
+              已通过文件服务器直链流式播放（支持拖动进度条按需加载）。
+            </div>
+          )}
         </div>
       )}
 

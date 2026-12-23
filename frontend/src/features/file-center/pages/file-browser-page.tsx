@@ -1,5 +1,5 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useEffect, useMemo, useState } from 'react'
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router'
 import {
   Badge,
@@ -10,6 +10,7 @@ import {
   Field,
   Input,
   Loading,
+  Pagination,
   Panel,
   Select,
   confirm,
@@ -20,6 +21,8 @@ import {
   usePermission,
 } from '@tasknexus/plugin-sdk'
 import {
+  DEFAULT_FILE_PAGE_SIZE,
+  FILE_PAGE_SIZE_OPTIONS,
   fileCenterApi,
   fileCenterKeys,
   formatFileSize,
@@ -40,10 +43,21 @@ function entryIconClass(entry: FileEntryItem): string {
   if (entry.is_dir) return 'icon-[ri--folder-3-fill] text-text-warning'
   const kind = classifyFilePreviewKind(entry)
   if (kind === 'image') return 'icon-[ri--image-line] text-text-accent'
+  if (kind === 'video') return 'icon-[ri--film-line] text-text-accent'
   if (kind === 'html') return 'icon-[ri--html5-line] text-text-accent'
   if (kind === 'perfetto') return 'icon-[ri--line-chart-line] text-text-success'
   if (kind === 'text') return 'icon-[ri--file-code-line] text-text-secondary'
   return 'icon-[ri--file-3-line] text-text-tertiary'
+}
+
+function parsePositivePage(raw: string | null): number {
+  const parsed = Number(raw)
+  return Number.isInteger(parsed) && parsed >= 1 ? parsed : 1
+}
+
+function parsePageSize(raw: string | null): number {
+  const parsed = Number(raw)
+  return FILE_PAGE_SIZE_OPTIONS.includes(parsed) ? parsed : DEFAULT_FILE_PAGE_SIZE
 }
 
 export default function FileBrowserPage() {
@@ -55,6 +69,9 @@ export default function FileBrowserPage() {
 
   const requestedSourceSlug = searchParams.get('source') || ''
   const currentPath = (searchParams.get('path') || '').replace(/^\/+|\/+$/g, '')
+  const currentPage = parsePositivePage(searchParams.get('page'))
+  const pageSize = parsePageSize(searchParams.get('page_size'))
+  const listTopRef = useRef<HTMLDivElement | null>(null)
 
   const [searchInput, setSearchInput] = useState('')
   const [activeSearch, setActiveSearch] = useState('')
@@ -91,9 +108,21 @@ export default function FileBrowserPage() {
   }, [activeSource?.id, currentPath])
 
   const entriesQuery = useQuery({
-    queryKey: fileCenterKeys.entries(activeSource?.id ?? '', currentPath, activeSearch),
-    queryFn: () => fileCenterApi.listEntries(activeSource!.id, currentPath, activeSearch),
+    queryKey: fileCenterKeys.entries(
+      activeSource?.id ?? '',
+      currentPath,
+      activeSearch,
+      currentPage,
+      pageSize,
+    ),
+    queryFn: () =>
+      fileCenterApi.listEntries(activeSource!.id, currentPath, {
+        search: activeSearch,
+        page: currentPage,
+        pageSize,
+      }),
     enabled: Boolean(activeSource),
+    placeholderData: keepPreviousData,
   })
 
   const auditLogsQuery = useQuery({
@@ -102,19 +131,60 @@ export default function FileBrowserPage() {
     enabled: auditOpen && Boolean(activeSource),
   })
 
-  const navigateTo = (nextPath: string, nextSourceSlug?: string) => {
-    const clean = nextPath.replace(/^\/+|\/+$/g, '')
-    const slug = nextSourceSlug ?? activeSource?.slug ?? ''
+  const updateQueryParams = (updates: {
+    sourceSlug?: string
+    path?: string
+    page?: number
+    pageSize?: number
+  }) => {
+    const cleanPath = (updates.path ?? currentPath).replace(/^\/+|\/+$/g, '')
+    const slug = updates.sourceSlug ?? activeSource?.slug ?? ''
+    const nextPage = updates.page ?? currentPage
+    const nextPageSize = updates.pageSize ?? pageSize
     const next = new URLSearchParams()
     if (slug) next.set('source', slug)
-    if (clean) next.set('path', clean)
+    if (cleanPath) next.set('path', cleanPath)
+    if (nextPage > 1) next.set('page', String(nextPage))
+    if (nextPageSize !== DEFAULT_FILE_PAGE_SIZE) next.set('page_size', String(nextPageSize))
     setSearchParams(next)
   }
+
+  const navigateTo = (nextPath: string, nextSourceSlug?: string) => {
+    updateQueryParams({
+      path: nextPath,
+      sourceSlug: nextSourceSlug,
+      page: 1,
+    })
+  }
+
+  const applySearch = (keyword: string) => {
+    setActiveSearch(keyword)
+    if (currentPage !== 1) {
+      updateQueryParams({ page: 1 })
+    }
+  }
+
+  const handlePageChange = (nextPage: number, nextPageSize: number) => {
+    updateQueryParams({ page: nextPage, pageSize: nextPageSize })
+    listTopRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' })
+  }
+
+  const serverPage = entriesQuery.data?.pagination.page
+  useEffect(() => {
+    if (
+      !entriesQuery.isPlaceholderData &&
+      !entriesQuery.isFetching &&
+      serverPage &&
+      serverPage !== currentPage
+    ) {
+      updateQueryParams({ page: serverPage })
+    }
+  }, [entriesQuery.isPlaceholderData, entriesQuery.isFetching, serverPage, currentPage])
 
   const refreshEntries = () => {
     if (!activeSource) return
     void queryClient.invalidateQueries({
-      queryKey: fileCenterKeys.entries(activeSource.id, currentPath, activeSearch),
+      queryKey: fileCenterKeys.entriesScope(activeSource.id),
     })
   }
 
@@ -208,6 +278,14 @@ export default function FileBrowserPage() {
   const breadcrumbs = currentPath ? currentPath.split('/') : []
   const listing = entriesQuery.data
   const entries = listing?.entries ?? []
+  const pagination = listing?.pagination ?? {
+    page: currentPage,
+    page_size: pageSize,
+    total: entries.length,
+    total_pages: 1,
+    has_next: false,
+    has_previous: false,
+  }
   const effectiveCanWrite = canWrite && activeSource.allow_write
   const effectiveCanDelete = canDelete && activeSource.allow_delete
 
@@ -241,10 +319,10 @@ export default function FileBrowserPage() {
                 placeholder="搜索当前目录及子目录文件"
                 onChange={(event) => setSearchInput(event.target.value)}
                 onKeyDown={(event) => {
-                  if (event.key === 'Enter') setActiveSearch(searchInput.trim())
+                  if (event.key === 'Enter') applySearch(searchInput.trim())
                 }}
               />
-              <Button size="small" variant="secondary" onClick={() => setActiveSearch(searchInput.trim())}>
+              <Button size="small" variant="secondary" onClick={() => applySearch(searchInput.trim())}>
                 搜索
               </Button>
               {activeSearch && (
@@ -253,7 +331,7 @@ export default function FileBrowserPage() {
                   variant="ghost"
                   onClick={() => {
                     setSearchInput('')
-                    setActiveSearch('')
+                    applySearch('')
                   }}
                 >
                   清除
@@ -325,135 +403,150 @@ export default function FileBrowserPage() {
         </div>
       </Panel>
 
-      <Panel className="overflow-hidden">
-        {entriesQuery.isLoading ? (
-          <div className="py-12">
-            <Loading label="读取目录内容..." />
-          </div>
-        ) : entriesQuery.isError ? (
-          <div className="p-6 text-text-destructive system-sm-regular">
-            {errorMessage(entriesQuery.error, '读取目录列表失败')}
-          </div>
-        ) : entries.length === 0 ? (
-          <div className="p-8">
-            <EmptyState
-              icon="icon-[ri--folder-open-line]"
-              title={activeSearch ? `未找到匹配「${activeSearch}」的文件` : '当前目录为空'}
-            />
-          </div>
-        ) : (
-          <div className="divide-y divide-divider-subtle">
-            {currentPath && !activeSearch && (
-              <button
-                type="button"
-                onClick={() => {
-                  const parent = breadcrumbs.slice(0, -1).join('/')
-                  navigateTo(parent)
-                }}
-                className="flex w-full cursor-pointer items-center gap-2 px-5 py-2.5 text-left text-text-secondary system-xs-medium hover:bg-state-base-hover-subtle"
-              >
-                <span className="icon-[ri--arrow-go-back-line] size-4" />
-                返回上一级
-              </button>
-            )}
-            {entries.map((entry) => (
+      <div ref={listTopRef}>
+        <Panel className="overflow-hidden">
+          {entriesQuery.isLoading ? (
+            <div className="py-12">
+              <Loading label="读取目录内容..." />
+            </div>
+          ) : entriesQuery.isError ? (
+            <div className="p-6 text-text-destructive system-sm-regular">
+              {errorMessage(entriesQuery.error, '读取目录列表失败')}
+            </div>
+          ) : entries.length === 0 ? (
+            <div className="p-8">
+              <EmptyState
+                icon="icon-[ri--folder-open-line]"
+                title={activeSearch ? `未找到匹配「${activeSearch}」的文件` : '当前目录为空'}
+              />
+            </div>
+          ) : (
+            <>
               <div
-                key={entry.path}
-                className="flex flex-wrap items-center justify-between gap-3 px-5 py-3 transition-colors hover:bg-state-base-hover-subtle"
+                className={`divide-y divide-divider-subtle ${entriesQuery.isPlaceholderData ? 'opacity-60 transition-opacity' : ''}`}
               >
-                <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                  <span className={`${entryIconClass(entry)} size-4 shrink-0`} />
+                {currentPath && !activeSearch && (
                   <button
                     type="button"
                     onClick={() => {
-                      if (entry.is_dir) {
-                        navigateTo(entry.path)
-                      } else {
-                        setPreviewEntry(entry)
-                      }
+                      const parent = breadcrumbs.slice(0, -1).join('/')
+                      navigateTo(parent)
                     }}
-                    className="cursor-pointer truncate text-left text-text-primary system-sm-regular hover:text-text-accent hover:underline"
+                    className="flex w-full cursor-pointer items-center gap-2 px-5 py-2.5 text-left text-text-secondary system-xs-medium hover:bg-state-base-hover-subtle"
                   >
-                    {entry.name}
+                    <span className="icon-[ri--arrow-go-back-line] size-4" />
+                    返回上一级
                   </button>
-                  {entry.is_dir && <Badge tone="gray">目录</Badge>}
-                </div>
+                )}
+                {entries.map((entry) => (
+                  <div
+                    key={entry.path}
+                    className="flex flex-wrap items-center justify-between gap-3 px-5 py-3 transition-colors hover:bg-state-base-hover-subtle"
+                  >
+                    <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                      <span className={`${entryIconClass(entry)} size-4 shrink-0`} />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (entry.is_dir) {
+                            navigateTo(entry.path)
+                          } else {
+                            setPreviewEntry(entry)
+                          }
+                        }}
+                        className="cursor-pointer truncate text-left text-text-primary system-sm-regular hover:text-text-accent hover:underline"
+                      >
+                        {entry.name}
+                      </button>
+                      {entry.is_dir && <Badge tone="gray">目录</Badge>}
+                    </div>
 
-                <div className="flex flex-wrap items-center gap-3">
-                  <span className="w-20 text-right text-text-tertiary system-xs-regular tabular-nums">
-                    {entry.is_dir ? `${entry.size} 项` : formatFileSize(entry.size)}
-                  </span>
-                  <span className="w-36 text-right text-text-tertiary system-xs-regular">
-                    {entry.mtime_ms > 0 ? formatDateTime(new Date(entry.mtime_ms).toISOString()) : '-'}
-                  </span>
-                  <div className="flex items-center gap-1">
-                    {!entry.is_dir && (
-                      <Button size="small" variant="ghost" onClick={() => setPreviewEntry(entry)}>
-                        {classifyFilePreviewKind(entry) === 'text' && effectiveCanWrite ? '编辑' : '预览'}
-                      </Button>
-                    )}
-                    {(!entry.is_dir || listing?.capabilities.allow_archive) && (
-                      <Button
-                        size="small"
-                        variant="ghost"
-                        onClick={() => void handleDownload(entry, entry.is_dir)}
-                      >
-                        {entry.is_dir ? '打包下载' : '下载'}
-                      </Button>
-                    )}
-                    {entry.public_url && (
-                      <Button
-                        size="small"
-                        variant="ghost"
-                        onClick={() => {
-                          void copyToClipboard(entry.public_url).then(
-                            () => toast.success('已复制内网直链'),
-                            () => toast.error('复制失败，请手动复制'),
-                          )
-                        }}
-                      >
-                        复制直链
-                      </Button>
-                    )}
-                    {effectiveCanWrite && (
-                      <Button
-                        size="small"
-                        variant="ghost"
-                        onClick={() => {
-                          setMoveTarget(entry)
-                          setMoveDestPath(entry.path)
-                        }}
-                      >
-                        重命名
-                      </Button>
-                    )}
-                    {effectiveCanDelete && (
-                      <Button
-                        size="small"
-                        variant="ghost"
-                        tone="destructive"
-                        onClick={async () => {
-                          const ok = await confirm({
-                            title: `删除「${entry.name}」`,
-                            description: entry.is_dir
-                              ? '将递归删除整个目录及其下全部文件，此操作不可恢复。'
-                              : '删除后不可恢复，请确认操作。',
-                            confirmText: '确认删除',
-                            destructive: true,
-                          })
-                          if (ok) deleteMutation.mutate(entry)
-                        }}
-                      >
-                        删除
-                      </Button>
-                    )}
+                    <div className="flex flex-wrap items-center gap-3">
+                      <span className="w-20 text-right text-text-tertiary system-xs-regular tabular-nums">
+                        {entry.is_dir ? `${entry.size} 项` : formatFileSize(entry.size)}
+                      </span>
+                      <span className="w-36 text-right text-text-tertiary system-xs-regular">
+                        {entry.mtime_ms > 0 ? formatDateTime(new Date(entry.mtime_ms).toISOString()) : '-'}
+                      </span>
+                      <div className="flex items-center gap-1">
+                        {!entry.is_dir && (
+                          <Button size="small" variant="ghost" onClick={() => setPreviewEntry(entry)}>
+                            {classifyFilePreviewKind(entry) === 'text' && effectiveCanWrite ? '编辑' : '预览'}
+                          </Button>
+                        )}
+                        {(!entry.is_dir || listing?.capabilities.allow_archive) && (
+                          <Button
+                            size="small"
+                            variant="ghost"
+                            onClick={() => void handleDownload(entry, entry.is_dir)}
+                          >
+                            {entry.is_dir ? '打包下载' : '下载'}
+                          </Button>
+                        )}
+                        {entry.public_url && (
+                          <Button
+                            size="small"
+                            variant="ghost"
+                            onClick={() => {
+                              void copyToClipboard(entry.public_url).then(
+                                () => toast.success('已复制内网直链'),
+                                () => toast.error('复制失败，请手动复制'),
+                              )
+                            }}
+                          >
+                            复制直链
+                          </Button>
+                        )}
+                        {effectiveCanWrite && (
+                          <Button
+                            size="small"
+                            variant="ghost"
+                            onClick={() => {
+                              setMoveTarget(entry)
+                              setMoveDestPath(entry.path)
+                            }}
+                          >
+                            重命名
+                          </Button>
+                        )}
+                        {effectiveCanDelete && (
+                          <Button
+                            size="small"
+                            variant="ghost"
+                            tone="destructive"
+                            onClick={async () => {
+                              const ok = await confirm({
+                                title: `删除「${entry.name}」`,
+                                description: entry.is_dir
+                                  ? '将递归删除整个目录及其下全部文件，此操作不可恢复。'
+                                  : '删除后不可恢复，请确认操作。',
+                                confirmText: '确认删除',
+                                destructive: true,
+                              })
+                              if (ok) deleteMutation.mutate(entry)
+                            }}
+                          >
+                            删除
+                          </Button>
+                        )}
+                      </div>
+                    </div>
                   </div>
-                </div>
+                ))}
               </div>
-            ))}
-          </div>
-        )}
-      </Panel>
+              <div className="border-t border-divider-subtle px-5 py-3">
+                <Pagination
+                  page={currentPage}
+                  pageSize={pageSize}
+                  total={pagination.total}
+                  pageSizeOptions={FILE_PAGE_SIZE_OPTIONS}
+                  onChange={handlePageChange}
+                />
+              </div>
+            </>
+          )}
+        </Panel>
+      </div>
 
       <FileUploadDialog
         open={uploadOpen}

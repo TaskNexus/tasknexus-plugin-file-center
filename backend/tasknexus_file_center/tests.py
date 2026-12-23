@@ -16,6 +16,7 @@ from rest_framework.test import APIClient
 from .drivers.base import FileCenterError, normalize_relative_path
 from .drivers.dufs import DufsDriver
 from .drivers.local import LocalDriver
+from .mcp_tools import build_file_center_mcp_tools
 from .models import FileAuditLog, FileSource
 from .services import file_center_storage_service, seed_default_dl_gem_source
 
@@ -311,3 +312,90 @@ class FileCenterApiAndServiceTests(TestCase):
         self.assertTrue(created_first)
         self.assertFalse(created_second)
         self.assertEqual(first.id, second.id)
+
+    def test_entries_pagination_and_mcp_list_pagination(self) -> None:
+        with tempfile.TemporaryDirectory() as root_dir:
+            root_path = Path(root_dir)
+            (root_path / "dir_a").mkdir()
+            (root_path / "dir_b").mkdir()
+            for index in range(1, 56):
+                (root_path / f"file_{index:03d}.txt").write_text(f"payload-{index}", encoding="utf-8")
+
+            source = FileSource.objects.create(
+                name="分页本地测试源",
+                slug="local-pagination-test",
+                driver=FileSource.Drivers.LOCAL,
+                root_path=root_dir,
+                is_default=True,
+                enabled=True,
+            )
+
+            default_resp = self.client.get(f"/api/file-center/sources/{source.id}/entries/")
+            self.assertEqual(default_resp.status_code, 200)
+            self.assertEqual(len(default_resp.data["entries"]), 50)
+            self.assertEqual(
+                default_resp.data["pagination"],
+                {
+                    "page": 1,
+                    "page_size": 50,
+                    "total": 57,
+                    "total_pages": 2,
+                    "has_next": True,
+                    "has_previous": False,
+                },
+            )
+            self.assertTrue(default_resp.data["entries"][0]["is_dir"])
+            self.assertEqual(default_resp.data["entries"][0]["name"], "dir_a")
+
+            page_two_resp = self.client.get(
+                f"/api/file-center/sources/{source.id}/entries/",
+                {"page": 2, "page_size": 20},
+            )
+            self.assertEqual(page_two_resp.status_code, 200)
+            self.assertEqual(len(page_two_resp.data["entries"]), 20)
+            self.assertEqual(page_two_resp.data["entries"][0]["name"], "file_019.txt")
+            self.assertEqual(page_two_resp.data["pagination"]["page"], 2)
+            self.assertEqual(page_two_resp.data["pagination"]["total_pages"], 3)
+            self.assertTrue(page_two_resp.data["pagination"]["has_next"])
+            self.assertTrue(page_two_resp.data["pagination"]["has_previous"])
+
+            clamped_resp = self.client.get(
+                f"/api/file-center/sources/{source.id}/entries/",
+                {"page": 99, "page_size": 20},
+            )
+            self.assertEqual(clamped_resp.status_code, 200)
+            self.assertEqual(clamped_resp.data["pagination"]["page"], 3)
+            self.assertEqual(len(clamped_resp.data["entries"]), 17)
+            self.assertFalse(clamped_resp.data["pagination"]["has_next"])
+
+            search_resp = self.client.get(
+                f"/api/file-center/sources/{source.id}/entries/",
+                {"search": "file_01", "page": 2, "page_size": 5},
+            )
+            self.assertEqual(search_resp.status_code, 200)
+            self.assertEqual(search_resp.data["pagination"]["total"], 10)
+            self.assertEqual(len(search_resp.data["entries"]), 5)
+
+            invalid_page_resp = self.client.get(
+                f"/api/file-center/sources/{source.id}/entries/",
+                {"page": 0},
+            )
+            self.assertEqual(invalid_page_resp.status_code, 400)
+            self.assertIn("正整数", invalid_page_resp.data["detail"])
+
+            invalid_size_resp = self.client.get(
+                f"/api/file-center/sources/{source.id}/entries/",
+                {"page_size": "abc"},
+            )
+            self.assertEqual(invalid_size_resp.status_code, 400)
+            self.assertIn("正整数", invalid_size_resp.data["detail"])
+
+            list_tool = next(tool for tool in build_file_center_mcp_tools() if tool.name == "file_center_list")
+            mcp_result = list_tool.handler(
+                self.admin,
+                {"source_slug": source.slug, "page": 2, "page_size": 25},
+            )
+            self.assertEqual(len(mcp_result["entries"]), 25)
+            self.assertEqual(mcp_result["pagination"]["page"], 2)
+            self.assertEqual(mcp_result["pagination"]["total"], 57)
+            self.assertEqual(mcp_result["pagination"]["total_pages"], 3)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO
 from urllib.parse import quote
@@ -9,6 +10,43 @@ from .drivers.base import FileEntry, FileStreamResponse, normalize_relative_path
 from .models import FileAuditLog, FileSource
 
 DEFAULT_DL_GEM_SLUG = "dl-gem-io"
+DEFAULT_ENTRIES_PAGE_SIZE = 50
+MAX_ENTRIES_PAGE_SIZE = 200
+
+
+def parse_positive_int(raw_value: Any, default: int, field_label: str) -> int:
+    if raw_value is None or raw_value == "":
+        return default
+    if isinstance(raw_value, bool):
+        raise FileCenterError(f"{field_label}必须为正整数。", 400)
+    try:
+        parsed = int(raw_value)
+    except (TypeError, ValueError) as error:
+        raise FileCenterError(f"{field_label}必须为正整数。", 400) from error
+    if parsed < 1:
+        raise FileCenterError(f"{field_label}必须为正整数。", 400)
+    return parsed
+
+
+def paginate_entries(
+    entries: list[FileEntry],
+    page: int,
+    page_size: int,
+) -> tuple[list[FileEntry], dict[str, Any]]:
+    clamped_size = min(page_size, MAX_ENTRIES_PAGE_SIZE)
+    total = len(entries)
+    total_pages = max(1, math.ceil(total / clamped_size))
+    current_page = min(page, total_pages)
+    start = (current_page - 1) * clamped_size
+    end = start + clamped_size
+    return entries[start:end], {
+        "page": current_page,
+        "page_size": clamped_size,
+        "total": total,
+        "total_pages": total_pages,
+        "has_next": current_page < total_pages,
+        "has_previous": current_page > 1,
+    }
 
 
 def serialize_file_entry(entry: FileEntry) -> dict[str, Any]:
