@@ -314,7 +314,7 @@ export function FileSourcesSettingsPanel(_props: PluginGeneralSettingsSectionPro
             />
           </Panel>
         ) : (
-          <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+          <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2 2xl:grid-cols-3">
             {filteredSources.map((source) => (
               <Panel key={source.id} className="flex flex-col justify-between gap-3.5 p-4">
                 <div className="flex flex-col gap-2">
