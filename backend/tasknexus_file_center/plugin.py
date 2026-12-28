@@ -1,4 +1,5 @@
 from plugin_system.base import (
+    PluginCleanupProvider,
     PluginMcpTool,
     PluginPermissionGroup,
     PluginUrlMount,
@@ -76,3 +77,8 @@ class FileCenterPlugin(TaskNexusPlugin):
         from .mcp_tools import build_file_center_mcp_tools
 
         return build_file_center_mcp_tools()
+
+    def get_cleanup_providers(self) -> list[PluginCleanupProvider]:
+        from .cleanup import build_file_center_cleanup_providers
+
+        return build_file_center_cleanup_providers()
