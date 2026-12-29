@@ -2,6 +2,7 @@ import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tansta
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router'
 import {
+  Avatar,
   Badge,
   Button,
   Card,
@@ -653,7 +654,17 @@ export default function FileBrowserPage() {
                 <div className="flex min-w-0 flex-col gap-1">
                   <div className="flex flex-wrap items-center gap-2">
                     <Badge tone={log.succeeded ? 'green' : 'red'}>{log.action.toUpperCase()}</Badge>
-                    <span className="text-text-primary system-xs-medium">{log.operator_name}</span>
+                    <span className="inline-flex items-center gap-1.5 text-text-primary system-xs-medium">
+                      {log.operator ? (
+                        <Avatar
+                          name={log.operator_name}
+                          src={log.operator_avatar_url}
+                          size={16}
+                          className="rounded-full"
+                        />
+                      ) : null}
+                      <span>{log.operator_name}</span>
+                    </span>
                     <span className="system-xs-regular text-text-secondary">/{log.path}</span>
                     {log.target_path && (
                       <span className="system-xs-regular text-text-accent">-&gt; /{log.target_path}</span>

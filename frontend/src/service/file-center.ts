@@ -96,6 +96,7 @@ export interface FileAuditLogItem {
   source_name: string
   operator: number | null
   operator_name: string
+  operator_avatar_url?: string
   action: 'upload' | 'edit' | 'mkdir' | 'move' | 'delete'
   path: string
   target_path: string

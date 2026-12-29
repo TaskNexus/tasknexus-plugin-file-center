@@ -1,6 +1,7 @@
 from rest_framework import serializers
 
 from plugin_system.crypto import encrypt_secret
+from plugin_system.sdk.avatars import UserAvatarUrlField
 from users.display import get_user_display_name
 
 from .models import FileAuditLog, FileSource
@@ -84,6 +85,7 @@ class FileSourceSerializer(serializers.ModelSerializer):
 
 class FileAuditLogSerializer(serializers.ModelSerializer):
     operator_name = serializers.SerializerMethodField()
+    operator_avatar_url = UserAvatarUrlField(source="operator")
     source_name = serializers.CharField(source="source.name", read_only=True, default="")
 
     class Meta:
@@ -95,6 +97,7 @@ class FileAuditLogSerializer(serializers.ModelSerializer):
             "source_name",
             "operator",
             "operator_name",
+            "operator_avatar_url",
             "action",
             "path",
             "target_path",
