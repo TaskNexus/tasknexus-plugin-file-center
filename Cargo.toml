@@ -1,6 +1,6 @@
 [package]
 name = "tasknexus-plugin-file-center"
-version = "1.2.3"
+version = "1.2.4"
 edition = "2024"
 license = "MIT"
 
@@ -10,14 +10,23 @@ path = "src/main.rs"
 
 [dependencies]
 axum = { version = "0.8", features = ["multipart"] }
+base64 = "0.22"
+bytes = "1.10"
 chrono = { version = "0.4", features = ["serde"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+futures = "0.3"
+percent-encoding = "2.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+russh = { version = "0.67", default-features = false, features = ["ring", "flate2", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
+russh-sftp = "4.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "postgres", "chrono", "json", "uuid"] }
 tokio = { version = "1.44", features = ["full"] }
-tower = "0.5"
+tokio-stream = "0.1"
+tokio-util = { version = "0.7", features = ["io"] }
+tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["cors", "normalize-path"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1.16", features = ["v7", "serde"] }
+zip = { version = "4.6", default-features = false, features = ["deflate"] }

@@ -1,28 +1,46 @@
-use std::fs;
+pub mod auth;
+pub mod cleanup;
+pub mod drivers;
+pub mod path;
+pub mod storage_service;
+
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
 
 use axum::{
     Json, Router,
-    extract::{Multipart, Path, Query, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    extract::{DefaultBodyLimit, Multipart, Path, Query, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
 use tower::Layer;
 use tower_http::cors::CorsLayer;
 use tower_http::normalize_path::{NormalizePath, NormalizePathLayer};
 
+pub use auth::{
+    ActionRule, CallerContext, PERMISSION_DELETE, PERMISSION_MANAGE, PERMISSION_VIEW,
+    PERMISSION_WRITE, PluginAccessPolicy, authenticate_and_authorize, decode_http_header_value,
+    evaluate_platform_permission, extract_caller_user_id, extract_caller_username,
+    extract_optional_caller_user_id, verify_internal_token,
+};
+pub use drivers::{FileEntryItem, FileStatInfo};
+pub use path::{
+    DEFAULT_ENTRIES_PAGE_SIZE, MAX_ENTRIES_PAGE_SIZE, MAX_TEXT_EDIT_BYTES, build_browser_link,
+    build_dufs_url, build_public_url, guess_content_type, join_relative_path,
+    normalize_relative_path, parse_positive_int, parse_positive_int_from_json,
+    percent_encode_segment,
+};
+
 pub const DEFAULT_MAX_TEXT_PREVIEW_BYTES: usize = 64 * 1024;
 const MASKED_SECRET_SENTINEL: &str = "__TASKNEXUS_SECRET_KEEP__";
 const DEFAULT_DL_GEM_SLUG: &str = "dl-gem-io";
-const DEFAULT_ENTRIES_PAGE_SIZE: usize = 50;
-const MAX_ENTRIES_PAGE_SIZE: usize = 200;
 
 #[derive(Debug, Clone)]
 pub struct FileSourceRow {
@@ -93,7 +111,7 @@ impl FileSourceRow {
         })
     }
 
-    fn effective_public_prefix(&self) -> String {
+    pub fn effective_public_prefix(&self) -> String {
         let prefix = self.public_url_prefix.trim().trim_end_matches('/');
         if !prefix.is_empty() {
             return prefix.to_string();
@@ -108,30 +126,36 @@ impl FileSourceRow {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FileEntryItem {
-    pub name: String,
-    pub path: String,
-    pub is_dir: bool,
-    pub size: u64,
-    pub mtime_ms: i64,
-    pub content_type: String,
-    pub public_url: String,
-}
-
 pub struct FileCenterState {
     pub pool: PgPool,
     pub host_url: String,
     pub internal_token: String,
     pub data_dir: PathBuf,
     pub http_client: reqwest::Client,
+    pub stream_http_client: reqwest::Client,
+}
+
+pub struct AuditRecord<'a> {
+    pub source: Option<&'a FileSourceRow>,
+    pub operator_id: Option<i64>,
+    pub action: &'a str,
+    pub path: &'a str,
+    pub target_path: &'a str,
+    pub size_bytes: i64,
+    pub succeeded: bool,
+    pub error_message: &'a str,
 }
 
 impl FileCenterState {
     pub fn new(pool: PgPool, host_url: String, internal_token: String, data_dir: PathBuf) -> Self {
-        let _ = fs::create_dir_all(&data_dir);
         let http_client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(60))
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        let stream_http_client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(600))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
@@ -140,19 +164,11 @@ impl FileCenterState {
             internal_token,
             data_dir,
             http_client,
+            stream_http_client,
         }
     }
 
-    fn resolve_local_root(&self, source: &FileSourceRow) -> PathBuf {
-        let trimmed = source.root_path.trim();
-        if !trimmed.is_empty() && trimmed != "/" {
-            PathBuf::from(trimmed)
-        } else {
-            self.data_dir.join("storage").join(&source.slug)
-        }
-    }
-
-    async fn encrypt_secret(&self, plaintext: &str) -> Result<String, (StatusCode, String)> {
+    pub async fn encrypt_secret(&self, plaintext: &str) -> Result<String, (StatusCode, String)> {
         if plaintext.is_empty() {
             return Ok(String::new());
         }
@@ -201,7 +217,7 @@ impl FileCenterState {
             })
     }
 
-    async fn decrypt_secret(&self, ciphertext: &str) -> Result<String, (StatusCode, String)> {
+    pub async fn decrypt_secret(&self, ciphertext: &str) -> Result<String, (StatusCode, String)> {
         if ciphertext.is_empty() {
             return Ok(String::new());
         }
@@ -250,22 +266,12 @@ impl FileCenterState {
             })
     }
 
-    async fn record_audit(
-        &self,
-        source: Option<&FileSourceRow>,
-        operator_id: Option<i64>,
-        action: &str,
-        path: &str,
-        target_path: &str,
-        size_bytes: i64,
-        succeeded: bool,
-        error_message: &str,
-    ) {
-        let source_id = source.map(|item| item.id);
-        let source_slug = source.map(|item| item.slug.as_str()).unwrap_or("");
-        let truncated_path: String = path.chars().take(1024).collect();
-        let truncated_target: String = target_path.chars().take(1024).collect();
-        let truncated_error: String = error_message.chars().take(2000).collect();
+    pub async fn record_audit(&self, record: AuditRecord<'_>) {
+        let source_id = record.source.map(|item| item.id);
+        let source_slug = record.source.map(|item| item.slug.as_str()).unwrap_or("");
+        let truncated_path: String = record.path.chars().take(1024).collect();
+        let truncated_target: String = record.target_path.chars().take(1024).collect();
+        let truncated_error: String = record.error_message.chars().take(2000).collect();
         let _ = sqlx::query(
             "INSERT INTO public.file_center_fileauditlog
              (source_id, source_slug, operator_id, action, path, target_path,
@@ -274,28 +280,21 @@ impl FileCenterState {
         )
         .bind(source_id)
         .bind(source_slug)
-        .bind(operator_id)
-        .bind(action)
+        .bind(record.operator_id)
+        .bind(record.action)
         .bind(&truncated_path)
         .bind(&truncated_target)
-        .bind(size_bytes.max(0))
-        .bind(succeeded)
+        .bind(record.size_bytes.max(0))
+        .bind(record.succeeded)
         .bind(&truncated_error)
         .execute(&self.pool)
         .await;
     }
 }
 
-fn error_response(status: StatusCode, message: impl Into<String>) -> Response {
+pub fn error_response(status: StatusCode, message: impl Into<String>) -> Response {
     let text = message.into();
     (status, Json(json!({ "detail": text, "error": text }))).into_response()
-}
-
-fn caller_user_id(headers: &HeaderMap) -> Option<i64> {
-    headers
-        .get("x-tasknexus-user-id")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|text| text.trim().parse::<i64>().ok())
 }
 
 fn format_user_display_name(first_name: &str, username: &str, empty_label: &str) -> String {
@@ -330,123 +329,6 @@ pub fn format_user_avatar_url(user_id: Option<i64>, avatar_file: &str) -> String
     }
 }
 
-pub fn normalize_relative_path(raw_path: &str) -> Result<String, String> {
-    if raw_path.contains('\0') {
-        return Err("文件路径包含非法空字符".to_string());
-    }
-    let replaced = raw_path.replace('\\', "/");
-    let trimmed = replaced.trim();
-    if trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':' {
-        return Err("禁止使用带盘符的绝对路径".to_string());
-    }
-    let mut segments = Vec::new();
-    for segment in trimmed.split('/') {
-        if segment.is_empty() || segment == "." {
-            continue;
-        }
-        if segment == ".." {
-            return Err("路径越界：禁止包含上级目录跳转".to_string());
-        }
-        segments.push(segment);
-    }
-    Ok(segments.join("/"))
-}
-
-fn percent_encode_segment(segment: &str) -> String {
-    let mut output = String::with_capacity(segment.len());
-    for byte in segment.as_bytes() {
-        let unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
-        if unreserved {
-            output.push(*byte as char);
-        } else {
-            output.push_str(&format!("%{:02X}", byte));
-        }
-    }
-    output
-}
-
-pub fn build_public_url(prefix: &str, raw_path: &str) -> Result<String, String> {
-    let base = prefix.trim().trim_end_matches('/');
-    let relative = normalize_relative_path(raw_path)?;
-    if base.is_empty() {
-        return Ok(format!("/{relative}"));
-    }
-    if relative.is_empty() {
-        return Ok(base.to_string());
-    }
-    let encoded = relative
-        .split('/')
-        .map(percent_encode_segment)
-        .collect::<Vec<_>>()
-        .join("/");
-    Ok(format!("{base}/{encoded}"))
-}
-
-pub fn build_dufs_url(
-    base_url: &str,
-    root_path: &str,
-    relative_path: &str,
-    trailing_slash: bool,
-) -> Result<String, String> {
-    let clean_base = base_url.trim().trim_end_matches('/');
-    if !clean_base.starts_with("http://") && !clean_base.starts_with("https://") {
-        return Err("dufs 文件源地址必须以 http:// 或 https:// 开头。".to_string());
-    }
-    let clean_root = normalize_relative_path(root_path)?;
-    let clean_relative = normalize_relative_path(relative_path)?;
-    let combined = match (clean_root.is_empty(), clean_relative.is_empty()) {
-        (true, true) => String::new(),
-        (false, true) => clean_root,
-        (true, false) => clean_relative,
-        (false, false) => format!("{clean_root}/{clean_relative}"),
-    };
-    if combined.is_empty() {
-        return Ok(format!("{clean_base}/"));
-    }
-    let encoded = combined
-        .split('/')
-        .map(percent_encode_segment)
-        .collect::<Vec<_>>()
-        .join("/");
-    let suffix = if trailing_slash { "/" } else { "" };
-    Ok(format!("{clean_base}/{encoded}{suffix}"))
-}
-
-fn guess_content_type(file_name: &str) -> String {
-    let lower = file_name.to_ascii_lowercase();
-    if lower.ends_with(".json") {
-        "application/json".to_string()
-    } else if lower.ends_with(".txt") || lower.ends_with(".log") {
-        "text/plain".to_string()
-    } else if lower.ends_with(".md") {
-        "text/markdown".to_string()
-    } else if lower.ends_with(".html") || lower.ends_with(".htm") {
-        "text/html".to_string()
-    } else if lower.ends_with(".xml") {
-        "application/xml".to_string()
-    } else if lower.ends_with(".yaml") || lower.ends_with(".yml") {
-        "application/x-yaml".to_string()
-    } else if lower.ends_with(".png") {
-        "image/png".to_string()
-    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
-        "image/jpeg".to_string()
-    } else if lower.ends_with(".webp") {
-        "image/webp".to_string()
-    } else if lower.ends_with(".svg") {
-        "image/svg+xml".to_string()
-    } else if lower.ends_with(".zip") {
-        "application/zip".to_string()
-    } else if lower.ends_with(".gz") || lower.ends_with(".tgz") {
-        "application/gzip".to_string()
-    } else if lower.ends_with(".apk") {
-        "application/vnd.android.package-archive".to_string()
-    } else if lower.ends_with(".ipa") {
-        "application/octet-stream".to_string()
-    } else {
-        "application/octet-stream".to_string()
-    }
-}
-
 pub fn paginate_entries(
     entries: Vec<FileEntryItem>,
     page: usize,
@@ -477,6 +359,7 @@ fn validate_source_fields(
     driver: &str,
     base_url: &str,
     host: &str,
+    port: i32,
     root_path: &str,
 ) -> Result<(), String> {
     match driver {
@@ -490,6 +373,10 @@ fn validate_source_fields(
             if host.trim().is_empty() {
                 return Err("SFTP 文件源必须填写服务器主机地址。".to_string());
             }
+            if !(1..=65535).contains(&port) {
+                return Err("SFTP 端口号必须在 1 到 65535 之间。".to_string());
+            }
+            drivers::sftp::normalize_sftp_root(root_path)?;
         }
         "local" => {
             if root_path.trim().is_empty() {
@@ -519,14 +406,18 @@ async fn fetch_source_by_id(
     .await
     .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("查询文件源失败：{error}")))?
     .ok_or_else(|| (StatusCode::NOT_FOUND, "文件源不存在。".to_string()))?;
-    FileSourceRow::from_pg_row(&row)
-        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("解析文件源记录失败：{error}")))
+    FileSourceRow::from_pg_row(&row).map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("解析文件源记录失败：{error}"),
+        )
+    })
 }
 
-async fn fetch_source_by_slug_or_default(
+async fn fetch_enabled_source_optional(
     pool: &PgPool,
     source_slug: Option<&str>,
-) -> Result<FileSourceRow, (StatusCode, String)> {
+) -> Result<Option<FileSourceRow>, (StatusCode, String)> {
     let cleaned = source_slug.unwrap_or("").trim();
     let row = if !cleaned.is_empty() {
         sqlx::query(
@@ -541,7 +432,6 @@ async fn fetch_source_by_slug_or_default(
         .fetch_optional(pool)
         .await
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("查询文件源失败：{error}")))?
-        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("文件源不存在或未启用：{cleaned}")))?
     } else {
         sqlx::query(
             "SELECT id::bigint AS id, name, slug, driver, base_url, host, port, username,
@@ -554,74 +444,60 @@ async fn fetch_source_by_slug_or_default(
         )
         .fetch_optional(pool)
         .await
-        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("查询默认文件源失败：{error}")))?
-        .ok_or_else(|| {
+        .map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("查询默认文件源失败：{error}"),
+            )
+        })?
+    };
+    match row {
+        Some(record) => FileSourceRow::from_pg_row(&record)
+            .map(Some)
+            .map_err(|error| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("解析文件源记录失败：{error}"),
+                )
+            }),
+        None => Ok(None),
+    }
+}
+
+async fn fetch_source_by_slug_or_default(
+    pool: &PgPool,
+    source_slug: Option<&str>,
+) -> Result<FileSourceRow, (StatusCode, String)> {
+    let cleaned = source_slug.unwrap_or("").trim();
+    let source = fetch_enabled_source_optional(pool, source_slug).await?;
+    source.ok_or_else(|| {
+        if cleaned.is_empty() {
             (
                 StatusCode::NOT_FOUND,
                 "尚未配置可用的文件中心文件源，请先在文件中心添加或初始化文件源。".to_string(),
             )
-        })?
-    };
-    FileSourceRow::from_pg_row(&row)
-        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("解析文件源记录失败：{error}")))
+        } else {
+            (StatusCode::NOT_FOUND, format!("文件源不存在或未启用：{cleaned}"))
+        }
+    })
 }
 
-async fn apply_dufs_auth(
-    state: &FileCenterState,
-    source: &FileSourceRow,
-    request: reqwest::RequestBuilder,
-) -> Result<reqwest::RequestBuilder, (StatusCode, String)> {
-    let username = source.username.trim();
-    let password = state.decrypt_secret(&source.encrypted_secret).await?;
-    if !username.is_empty() || !password.is_empty() {
-        Ok(request.basic_auth(username, Some(password)))
-    } else {
-        Ok(request)
+async fn resolve_service_source(
+    pool: &PgPool,
+    payload: &Value,
+) -> Result<FileSourceRow, (StatusCode, String)> {
+    if let Some(source_id) = payload.get("source_id").and_then(Value::as_i64) {
+        let source = fetch_source_by_id(pool, source_id).await?;
+        if !source.enabled {
+            return Err((StatusCode::FORBIDDEN, "该文件源已停用。".to_string()));
+        }
+        return Ok(source);
     }
-}
-
-async fn check_dufs_response(
-    response: reqwest::Response,
-    action_label: &str,
-) -> Result<reqwest::Response, (StatusCode, String)> {
-    let status = response.status();
-    if status.is_success() {
-        return Ok(response);
-    }
-    if status == reqwest::StatusCode::NOT_FOUND {
-        return Err((
-            StatusCode::NOT_FOUND,
-            format!("{action_label}失败：目标文件或目录不存在。"),
-        ));
-    }
-    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        return Err((
-            StatusCode::FORBIDDEN,
-            format!("{action_label}失败：远端文件服务拒绝访问（HTTP {status}）。"),
-        ));
-    }
-    let snippet: String = response
-        .text()
-        .await
-        .unwrap_or_default()
-        .trim()
-        .chars()
-        .take(200)
-        .collect();
-    let mapped_status = if status.is_server_error() {
-        StatusCode::BAD_GATEWAY
-    } else {
-        StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY)
-    };
-    let detail = if snippet.is_empty() {
-        "服务返回异常".to_string()
-    } else {
-        snippet
-    };
-    Err((
-        mapped_status,
-        format!("{action_label}失败（HTTP {status}）：{detail}"),
-    ))
+    let slug = payload
+        .get("source_slug")
+        .or_else(|| payload.get("source"))
+        .and_then(Value::as_str);
+    fetch_source_by_slug_or_default(pool, slug).await
 }
 
 pub fn build_router(state: Arc<FileCenterState>) -> Router {
@@ -637,6 +513,18 @@ pub fn build_router(state: Arc<FileCenterState>) -> Router {
         .route(
             "/_internal/services/{service_name}/call",
             post(internal_call_service),
+        )
+        .route(
+            "/_internal/cleanup/providers",
+            get(cleanup::internal_cleanup_providers),
+        )
+        .route(
+            "/_internal/cleanup/preview",
+            post(cleanup::internal_cleanup_preview),
+        )
+        .route(
+            "/_internal/cleanup/run",
+            post(cleanup::internal_cleanup_run),
         )
         .route(
             "/api/file-center/sources",
@@ -658,7 +546,10 @@ pub fn build_router(state: Arc<FileCenterState>) -> Router {
             "/api/file-center/sources/{source_id}/entries",
             get(list_entries).delete(delete_entry),
         )
-        .route("/api/file-center/sources/{source_id}/mkdir", post(create_dir))
+        .route(
+            "/api/file-center/sources/{source_id}/mkdir",
+            post(create_directory_handler),
+        )
         .route(
             "/api/file-center/sources/{source_id}/upload",
             post(upload_files),
@@ -673,6 +564,7 @@ pub fn build_router(state: Arc<FileCenterState>) -> Router {
         )
         .route("/api/file-center/sources/{source_id}/move", post(move_entry))
         .route("/api/file-center/audit-logs", get(list_audit_logs))
+        .layer(DefaultBodyLimit::disable())
         .layer(CorsLayer::permissive())
         .with_state(state)
 }
@@ -689,17 +581,37 @@ async fn internal_health() -> Json<Value> {
     }))
 }
 
-async fn internal_manifest() -> Json<Value> {
+async fn internal_manifest(
+    State(state): State<Arc<FileCenterState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err((status, message)) = verify_internal_token(&headers, &state.internal_token) {
+        return error_response(status, message);
+    }
     let manifest: Value = serde_json::from_str(include_str!("../plugin.json"))
         .unwrap_or_else(|_| json!({ "id": "file_center" }));
-    Json(manifest)
+    Json(manifest).into_response()
 }
 
-async fn internal_hook() -> Json<Value> {
-    Json(json!({ "ok": true }))
+async fn internal_hook(
+    State(state): State<Arc<FileCenterState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err((status, message)) = verify_internal_token(&headers, &state.internal_token) {
+        return error_response(status, message);
+    }
+    Json(json!({ "ok": true })).into_response()
 }
 
-async fn list_sources(State(state): State<Arc<FileCenterState>>) -> Response {
+async fn list_sources(
+    State(state): State<Arc<FileCenterState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err((status, message)) =
+        authenticate_and_authorize(&state.pool, &headers, PERMISSION_VIEW).await
+    {
+        return error_response(status, message);
+    }
     let rows = match sqlx::query(
         "SELECT id::bigint AS id, name, slug, driver, base_url, host, port, username,
                 encrypted_secret, root_path, public_url_prefix, allow_write, allow_delete,
@@ -735,8 +647,14 @@ async fn list_sources(State(state): State<Arc<FileCenterState>>) -> Response {
 
 async fn get_source(
     State(state): State<Arc<FileCenterState>>,
+    headers: HeaderMap,
     Path(source_id): Path<i64>,
 ) -> Response {
+    if let Err((status, message)) =
+        authenticate_and_authorize(&state.pool, &headers, PERMISSION_VIEW).await
+    {
+        return error_response(status, message);
+    }
     match fetch_source_by_id(&state.pool, source_id).await {
         Ok(source) => Json(source.to_api_json()).into_response(),
         Err((status, message)) => error_response(status, message),
@@ -794,8 +712,14 @@ fn default_true() -> bool {
 
 async fn create_source(
     State(state): State<Arc<FileCenterState>>,
+    headers: HeaderMap,
     Json(payload): Json<CreateSourcePayload>,
 ) -> Response {
+    if let Err((status, message)) =
+        authenticate_and_authorize(&state.pool, &headers, PERMISSION_MANAGE).await
+    {
+        return error_response(status, message);
+    }
     let name = payload.name.trim().to_string();
     if name.is_empty() {
         return error_response(StatusCode::BAD_REQUEST, "文件源名称不能为空。");
@@ -804,6 +728,7 @@ async fn create_source(
         payload.driver.trim(),
         &payload.base_url,
         &payload.host,
+        payload.port,
         &payload.root_path,
     ) {
         return error_response(StatusCode::BAD_REQUEST, message);
@@ -823,18 +748,17 @@ async fn create_source(
             .await
             .unwrap_or(0);
     let is_default = payload.is_default || existing_count == 0;
-    if is_default {
-        if let Err(error) = sqlx::query(
+    if is_default
+        && let Err(error) = sqlx::query(
             "UPDATE public.file_center_filesource SET is_default = FALSE WHERE is_default = TRUE",
         )
         .execute(&state.pool)
         .await
-        {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("重置默认文件源标记失败：{error}"),
-            );
-        }
+    {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("重置默认文件源标记失败：{error}"),
+        );
     }
     let row = match sqlx::query(
         "INSERT INTO public.file_center_filesource
@@ -881,13 +805,18 @@ async fn create_source(
             );
         }
     };
-    if source.driver == "local" {
-        let _ = fs::create_dir_all(state.resolve_local_root(&source));
-    }
     (StatusCode::CREATED, Json(source.to_api_json())).into_response()
 }
 
-async fn seed_default_source(State(state): State<Arc<FileCenterState>>) -> Response {
+async fn seed_default_source(
+    State(state): State<Arc<FileCenterState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err((status, message)) =
+        authenticate_and_authorize(&state.pool, &headers, PERMISSION_MANAGE).await
+    {
+        return error_response(status, message);
+    }
     let existing = sqlx::query(
         "SELECT id::bigint AS id, name, slug, driver, base_url, host, port, username,
                 encrypted_secret, root_path, public_url_prefix, allow_write, allow_delete,
@@ -970,9 +899,15 @@ async fn seed_default_source(State(state): State<Arc<FileCenterState>>) -> Respo
 
 async fn update_source(
     State(state): State<Arc<FileCenterState>>,
+    headers: HeaderMap,
     Path(source_id): Path<i64>,
     Json(payload): Json<Value>,
 ) -> Response {
+    if let Err((status, message)) =
+        authenticate_and_authorize(&state.pool, &headers, PERMISSION_MANAGE).await
+    {
+        return error_response(status, message);
+    }
     let existing = match fetch_source_by_id(&state.pool, source_id).await {
         Ok(source) => source,
         Err((status, message)) => return error_response(status, message),
@@ -1044,7 +979,7 @@ async fn update_source(
         .map(str::to_string)
         .unwrap_or(existing.description);
 
-    if let Err(message) = validate_source_fields(&driver, &base_url, &host, &root_path) {
+    if let Err(message) = validate_source_fields(&driver, &base_url, &host, port, &root_path) {
         return error_response(StatusCode::BAD_REQUEST, message);
     }
 
@@ -1058,19 +993,18 @@ async fn update_source(
         _ => existing.encrypted_secret,
     };
 
-    if is_default {
-        if let Err(error) = sqlx::query(
+    if is_default
+        && let Err(error) = sqlx::query(
             "UPDATE public.file_center_filesource SET is_default = FALSE WHERE is_default = TRUE AND id <> $1",
         )
         .bind(source_id)
         .execute(&state.pool)
         .await
-        {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("更新默认文件源标记失败：{error}"),
-            );
-        }
+    {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("更新默认文件源标记失败：{error}"),
+        );
     }
 
     let row = match sqlx::query(
@@ -1122,16 +1056,51 @@ async fn update_source(
 
 async fn delete_source(
     State(state): State<Arc<FileCenterState>>,
+    headers: HeaderMap,
     Path(source_id): Path<i64>,
 ) -> Response {
+    if let Err((status, message)) =
+        authenticate_and_authorize(&state.pool, &headers, PERMISSION_MANAGE).await
+    {
+        return error_response(status, message);
+    }
+    let mut transaction = match state.pool.begin().await {
+        Ok(active) => active,
+        Err(error) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("开启删除文件源事务失败：{error}"),
+            );
+        }
+    };
+    if let Err(error) = sqlx::query(
+        "UPDATE public.file_center_fileauditlog SET source_id = NULL WHERE source_id = $1",
+    )
+    .bind(source_id)
+    .execute(&mut *transaction)
+    .await
+    {
+        let _ = transaction.rollback().await;
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("解除审计日志关联失败：{error}"),
+        );
+    }
     if let Err(error) = sqlx::query("DELETE FROM public.file_center_filesource WHERE id = $1")
         .bind(source_id)
-        .execute(&state.pool)
+        .execute(&mut *transaction)
         .await
     {
+        let _ = transaction.rollback().await;
         return error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("删除文件源失败：{error}"),
+        );
+    }
+    if let Err(error) = transaction.commit().await {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("提交删除文件源事务失败：{error}"),
         );
     }
     StatusCode::NO_CONTENT.into_response()
@@ -1139,86 +1108,21 @@ async fn delete_source(
 
 async fn test_source(
     State(state): State<Arc<FileCenterState>>,
+    headers: HeaderMap,
     Path(source_id): Path<i64>,
 ) -> Response {
+    if let Err((status, message)) =
+        authenticate_and_authorize(&state.pool, &headers, PERMISSION_VIEW).await
+    {
+        return error_response(status, message);
+    }
     let source = match fetch_source_by_id(&state.pool, source_id).await {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
     };
-    match source.driver.as_str() {
-        "dufs" => {
-            let url = match build_dufs_url(&source.base_url, &source.root_path, "", true) {
-                Ok(value) => value,
-                Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
-            };
-            let request = state.http_client.get(&url).query(&[("json", "")]);
-            let request = match apply_dufs_auth(&state, &source, request).await {
-                Ok(builder) => builder,
-                Err((status, message)) => return error_response(status, message),
-            };
-            let response = match request.send().await {
-                Ok(result) => result,
-                Err(error) => {
-                    return error_response(
-                        StatusCode::BAD_GATEWAY,
-                        format!("无法连接到文件服务 {}：{error}", source.base_url),
-                    );
-                }
-            };
-            let response = match check_dufs_response(response, "连接测试").await {
-                Ok(ok_response) => ok_response,
-                Err((status, message)) => return error_response(status, message),
-            };
-            let payload: Value = match response.json().await {
-                Ok(value) => value,
-                Err(error) => {
-                    return error_response(
-                        StatusCode::BAD_GATEWAY,
-                        format!("解析 dufs 响应失败：{error}"),
-                    );
-                }
-            };
-            let item_count = payload
-                .get("paths")
-                .and_then(Value::as_array)
-                .map(Vec::len)
-                .unwrap_or(0);
-            Json(json!({
-                "ok": true,
-                "driver": "dufs",
-                "url": url,
-                "capabilities": {
-                    "allow_upload": payload.get("allow_upload").and_then(Value::as_bool).unwrap_or(false),
-                    "allow_delete": payload.get("allow_delete").and_then(Value::as_bool).unwrap_or(false),
-                    "allow_search": payload.get("allow_search").and_then(Value::as_bool).unwrap_or(false),
-                    "allow_archive": payload.get("allow_archive").and_then(Value::as_bool).unwrap_or(false),
-                    "auth": payload.get("auth").and_then(Value::as_bool).unwrap_or(false)
-                },
-                "item_count": item_count
-            }))
-            .into_response()
-        }
-        "local" => {
-            let root = state.resolve_local_root(&source);
-            let _ = fs::create_dir_all(&root);
-            let item_count = fs::read_dir(&root).map(Iterator::count).unwrap_or(0);
-            Json(json!({
-                "ok": true,
-                "driver": "local",
-                "item_count": item_count,
-                "capabilities": {
-                    "allow_upload": source.allow_write,
-                    "allow_delete": source.allow_delete,
-                    "allow_search": true,
-                    "allow_archive": false
-                }
-            }))
-            .into_response()
-        }
-        other => error_response(
-            StatusCode::BAD_REQUEST,
-            format!("当前 Worker 暂不支持 {other} 驱动连接测试。"),
-        ),
+    match drivers::test_connection(&state, &source).await {
+        Ok(result) => Json(result).into_response(),
+        Err((status, message)) => error_response(status, message),
     }
 }
 
@@ -1226,17 +1130,35 @@ async fn test_source(
 struct EntryQuery {
     path: Option<String>,
     search: Option<String>,
-    page: Option<usize>,
-    page_size: Option<usize>,
+    page: Option<String>,
+    page_size: Option<String>,
     archive: Option<String>,
     inline: Option<String>,
 }
 
 async fn list_entries(
     State(state): State<Arc<FileCenterState>>,
+    headers: HeaderMap,
     Path(source_id): Path<i64>,
     Query(query): Query<EntryQuery>,
 ) -> Response {
+    if let Err((status, message)) =
+        authenticate_and_authorize(&state.pool, &headers, PERMISSION_VIEW).await
+    {
+        return error_response(status, message);
+    }
+    let page = match parse_positive_int(query.page.as_deref(), 1, "页码") {
+        Ok(value) => value,
+        Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
+    };
+    let page_size = match parse_positive_int(
+        query.page_size.as_deref(),
+        DEFAULT_ENTRIES_PAGE_SIZE,
+        "每页条数",
+    ) {
+        Ok(value) => value,
+        Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
+    };
     let source = match fetch_source_by_id(&state.pool, source_id).await {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
@@ -1244,173 +1166,22 @@ async fn list_entries(
     if !source.enabled {
         return error_response(StatusCode::FORBIDDEN, "该文件源已停用。");
     }
-    let relative = match normalize_relative_path(query.path.as_deref().unwrap_or("")) {
-        Ok(value) => value,
-        Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
+    let listing = match drivers::list_directory(
+        &state,
+        &source,
+        query.path.as_deref().unwrap_or(""),
+        query.search.as_deref().unwrap_or(""),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err((status, message)) => return error_response(status, message),
     };
-    let page = query.page.unwrap_or(1);
-    let page_size = query.page_size.unwrap_or(DEFAULT_ENTRIES_PAGE_SIZE);
-    let public_prefix = source.effective_public_prefix();
-
-    let (mut entries, capabilities) = match source.driver.as_str() {
-        "dufs" => {
-            let url = match build_dufs_url(&source.base_url, &source.root_path, &relative, true) {
-                Ok(value) => value,
-                Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
-            };
-            let mut params = vec![("json", "")];
-            let search_trimmed = query.search.as_deref().unwrap_or("").trim();
-            if !search_trimmed.is_empty() {
-                params.push(("q", search_trimmed));
-            }
-            let request = state.http_client.get(&url).query(&params);
-            let request = match apply_dufs_auth(&state, &source, request).await {
-                Ok(builder) => builder,
-                Err((status, message)) => return error_response(status, message),
-            };
-            let response = match request.send().await {
-                Ok(result) => result,
-                Err(error) => {
-                    return error_response(
-                        StatusCode::BAD_GATEWAY,
-                        format!("读取目录列表失败：{error}"),
-                    );
-                }
-            };
-            let response = match check_dufs_response(response, "读取目录").await {
-                Ok(ok_response) => ok_response,
-                Err((status, message)) => return error_response(status, message),
-            };
-            let payload: Value = match response.json().await {
-                Ok(value) => value,
-                Err(error) => {
-                    return error_response(
-                        StatusCode::BAD_GATEWAY,
-                        format!("解析目录响应失败：{error}"),
-                    );
-                }
-            };
-            let mut items = Vec::new();
-            if let Some(paths) = payload.get("paths").and_then(Value::as_array) {
-                for raw in paths {
-                    let raw_name = raw
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .trim()
-                        .trim_matches('/');
-                    if raw_name.is_empty() {
-                        continue;
-                    }
-                    let path_type = raw.get("path_type").and_then(Value::as_str).unwrap_or("");
-                    let is_dir = matches!(path_type, "Dir" | "SymlinkDir");
-                    let item_path = if relative.is_empty() {
-                        raw_name.to_string()
-                    } else {
-                        format!("{relative}/{raw_name}")
-                    };
-                    let mut public_url =
-                        build_public_url(&public_prefix, &item_path).unwrap_or_default();
-                    if is_dir && !public_url.is_empty() && !public_url.ends_with('/') {
-                        public_url.push('/');
-                    }
-                    items.push(FileEntryItem {
-                        name: raw_name.to_string(),
-                        path: item_path,
-                        is_dir,
-                        size: raw.get("size").and_then(Value::as_u64).unwrap_or(0),
-                        mtime_ms: raw.get("mtime").and_then(Value::as_i64).unwrap_or(0),
-                        content_type: if is_dir {
-                            "inode/directory".to_string()
-                        } else {
-                            guess_content_type(raw_name)
-                        },
-                        public_url,
-                    });
-                }
-            }
-            let capabilities = json!({
-                "allow_upload": payload.get("allow_upload").and_then(Value::as_bool).unwrap_or(false),
-                "allow_delete": payload.get("allow_delete").and_then(Value::as_bool).unwrap_or(false),
-                "allow_search": payload.get("allow_search").and_then(Value::as_bool).unwrap_or(false),
-                "allow_archive": payload.get("allow_archive").and_then(Value::as_bool).unwrap_or(false)
-            });
-            (items, capabilities)
-        }
-        "local" => {
-            let dir = state.resolve_local_root(&source).join(&relative);
-            let _ = fs::create_dir_all(&dir);
-            let search_lower = query
-                .search
-                .as_deref()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            let mut items = Vec::new();
-            if let Ok(read_dir) = fs::read_dir(&dir) {
-                for entry in read_dir.flatten() {
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    if !search_lower.is_empty()
-                        && !name.to_ascii_lowercase().contains(&search_lower)
-                    {
-                        continue;
-                    }
-                    let metadata = entry.metadata().ok();
-                    let is_dir = metadata.as_ref().is_some_and(|meta| meta.is_dir());
-                    let size = metadata.as_ref().map(|meta| meta.len()).unwrap_or(0);
-                    let mtime_ms = metadata
-                        .as_ref()
-                        .and_then(|meta| meta.modified().ok())
-                        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-                        .map(|duration| duration.as_millis() as i64)
-                        .unwrap_or(0);
-                    let entry_path = if relative.is_empty() {
-                        name.clone()
-                    } else {
-                        format!("{relative}/{name}")
-                    };
-                    items.push(FileEntryItem {
-                        name: name.clone(),
-                        path: entry_path.clone(),
-                        is_dir,
-                        size,
-                        mtime_ms,
-                        content_type: if is_dir {
-                            "inode/directory".to_string()
-                        } else {
-                            guess_content_type(&name)
-                        },
-                        public_url: build_public_url(&public_prefix, &entry_path)
-                            .unwrap_or_default(),
-                    });
-                }
-            }
-            let capabilities = json!({
-                "allow_upload": source.allow_write,
-                "allow_delete": source.allow_delete,
-                "allow_search": true,
-                "allow_archive": false
-            });
-            (items, capabilities)
-        }
-        other => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                format!("当前 Worker 暂不支持 {other} 驱动目录列举。"),
-            );
-        }
-    };
-
-    entries.sort_by(|left, right| {
-        (!left.is_dir)
-            .cmp(&(!right.is_dir))
-            .then_with(|| left.name.to_ascii_lowercase().cmp(&right.name.to_ascii_lowercase()))
-    });
-    let (page_entries, pagination) = paginate_entries(entries, page, page_size);
+    let (page_entries, pagination) = paginate_entries(listing.entries, page, page_size);
     Json(json!({
         "source": source.to_api_json(),
-        "path": relative,
-        "capabilities": capabilities,
+        "path": listing.path,
+        "capabilities": listing.capabilities,
         "entries": page_entries,
         "pagination": pagination
     }))
@@ -1422,13 +1193,16 @@ struct PathPayload {
     path: String,
 }
 
-async fn create_dir(
+async fn create_directory_handler(
     State(state): State<Arc<FileCenterState>>,
     headers: HeaderMap,
     Path(source_id): Path<i64>,
     Json(payload): Json<PathPayload>,
 ) -> Response {
-    let operator_id = caller_user_id(&headers);
+    let caller = match authenticate_and_authorize(&state.pool, &headers, PERMISSION_WRITE).await {
+        Ok(user) => user,
+        Err((status, message)) => return error_response(status, message),
+    };
     let source = match fetch_source_by_id(&state.pool, source_id).await {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
@@ -1436,70 +1210,52 @@ async fn create_dir(
     if !source.enabled || !source.allow_write {
         return error_response(StatusCode::FORBIDDEN, "当前文件源未开启写入权限。");
     }
-    let relative = match normalize_relative_path(&payload.path) {
-        Ok(value) if !value.is_empty() => value,
-        Ok(_) => return error_response(StatusCode::BAD_REQUEST, "目录路径不能为空。"),
-        Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
-    };
-    let result = match source.driver.as_str() {
-        "dufs" => {
-            let url = match build_dufs_url(&source.base_url, &source.root_path, &relative, true) {
-                Ok(value) => value,
-                Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
-            };
-            let method = Method::from_bytes(b"MKCOL").unwrap();
-            let request = state.http_client.request(method, &url);
-            let request = match apply_dufs_auth(&state, &source, request).await {
-                Ok(builder) => builder,
-                Err((status, message)) => return error_response(status, message),
-            };
-            match request.send().await {
-                Ok(response) => {
-                    if matches!(response.status().as_u16(), 200 | 201 | 204 | 405) {
-                        Ok(())
-                    } else {
-                        check_dufs_response(response, "创建目录").await.map(|_| ())
-                    }
-                }
-                Err(error) => Err((
-                    StatusCode::BAD_GATEWAY,
-                    format!("创建目录失败：{error}"),
-                )),
-            }
+    let relative = match normalize_relative_path(&payload.path, false) {
+        Ok(value) => value,
+        Err(message) => {
+            state
+                .record_audit(AuditRecord {
+                    source: Some(&source),
+                    operator_id: Some(caller.user_id),
+                    action: "mkdir",
+                    path: &payload.path,
+                    target_path: "",
+                    size_bytes: 0,
+                    succeeded: false,
+                    error_message: &message,
+                })
+                .await;
+            return error_response(StatusCode::BAD_REQUEST, message);
         }
-        "local" => {
-            let target = state.resolve_local_root(&source).join(&relative);
-            fs::create_dir_all(&target).map_err(|error| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("创建目录失败：{error}"),
-                )
-            })
-        }
-        other => Err((
-            StatusCode::BAD_REQUEST,
-            format!("当前 Worker 暂不支持 {other} 驱动创建目录。"),
-        )),
     };
-    match result {
+    match drivers::create_directory(&state, &source, &relative).await {
         Ok(()) => {
             state
-                .record_audit(Some(&source), operator_id, "mkdir", &relative, "", 0, true, "")
+                .record_audit(AuditRecord {
+                    source: Some(&source),
+                    operator_id: Some(caller.user_id),
+                    action: "mkdir",
+                    path: &relative,
+                    target_path: "",
+                    size_bytes: 0,
+                    succeeded: true,
+                    error_message: "",
+                })
                 .await;
             (StatusCode::CREATED, Json(json!({ "ok": true, "path": relative }))).into_response()
         }
         Err((status, message)) => {
             state
-                .record_audit(
-                    Some(&source),
-                    operator_id,
-                    "mkdir",
-                    &relative,
-                    "",
-                    0,
-                    false,
-                    &message,
-                )
+                .record_audit(AuditRecord {
+                    source: Some(&source),
+                    operator_id: Some(caller.user_id),
+                    action: "mkdir",
+                    path: &relative,
+                    target_path: "",
+                    size_bytes: 0,
+                    succeeded: false,
+                    error_message: &message,
+                })
                 .await;
             error_response(status, message)
         }
@@ -1512,7 +1268,10 @@ async fn upload_files(
     Path(source_id): Path<i64>,
     mut multipart: Multipart,
 ) -> Response {
-    let operator_id = caller_user_id(&headers);
+    let caller = match authenticate_and_authorize(&state.pool, &headers, PERMISSION_WRITE).await {
+        Ok(user) => user,
+        Err((status, message)) => return error_response(status, message),
+    };
     let source = match fetch_source_by_id(&state.pool, source_id).await {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
@@ -1523,10 +1282,31 @@ async fn upload_files(
     let public_prefix = source.effective_public_prefix();
     let mut base_path = String::new();
     let mut uploaded_items = Vec::new();
-    while let Ok(Some(field)) = multipart.next_field().await {
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(item)) => item,
+            Ok(None) => break,
+            Err(error) => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    format!("解析上传表单失败：{error}"),
+                );
+            }
+        };
         let field_name = field.name().unwrap_or_default().to_string();
         if field_name == "path" {
-            base_path = field.text().await.unwrap_or_default();
+            base_path = match field.text().await {
+                Ok(value) => value,
+                Err(error) => {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        format!("读取目标目录参数失败：{error}"),
+                    );
+                }
+            };
+            continue;
+        }
+        if field_name != "files" && field_name != "file" && field.file_name().is_none() {
             continue;
         }
         let file_name = field
@@ -1539,102 +1319,50 @@ async fn upload_files(
             .trim()
             .to_string();
         let content_type = field.content_type().unwrap_or("").to_string();
-        let bytes = match field.bytes().await {
-            Ok(data) => data,
-            Err(error) => {
-                return error_response(
-                    StatusCode::BAD_REQUEST,
-                    format!("读取上传文件失败：{error}"),
-                );
-            }
-        };
-        let combined = if base_path.trim().is_empty() {
-            file_name.clone()
-        } else {
-            format!("{}/{}", base_path.trim_end_matches('/'), file_name)
-        };
-        let safe_relative = match normalize_relative_path(&combined) {
+        let clean_directory = match normalize_relative_path(&base_path, true) {
             Ok(value) => value,
             Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
         };
-        let written = bytes.len() as i64;
-        let write_result = match source.driver.as_str() {
-            "dufs" => {
-                let url = match build_dufs_url(
-                    &source.base_url,
-                    &source.root_path,
-                    &safe_relative,
-                    false,
-                ) {
-                    Ok(value) => value,
-                    Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
-                };
-                let mut request = state.http_client.put(&url).body(bytes.to_vec());
-                if !content_type.is_empty() {
-                    request = request.header(header::CONTENT_TYPE, content_type.as_str());
-                }
-                let request = match apply_dufs_auth(&state, &source, request).await {
-                    Ok(builder) => builder,
-                    Err((status, message)) => return error_response(status, message),
-                };
-                match request.send().await {
-                    Ok(response) => check_dufs_response(response, "上传文件").await.map(|_| ()),
-                    Err(error) => Err((
-                        StatusCode::BAD_GATEWAY,
-                        format!("上传文件到 {safe_relative} 失败：{error}"),
-                    )),
-                }
-            }
-            "local" => {
-                let destination = state.resolve_local_root(&source).join(&safe_relative);
-                if let Some(parent) = destination.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                fs::write(&destination, &bytes).map_err(|error| {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("保存文件失败：{error}"),
-                    )
-                })
-            }
-            other => Err((
-                StatusCode::BAD_REQUEST,
-                format!("当前 Worker 暂不支持 {other} 驱动上传文件。"),
-            )),
+        let safe_relative = match join_relative_path(&clean_directory, &file_name) {
+            Ok(value) => value,
+            Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
         };
-        match write_result {
-            Ok(()) => {
+        match drivers::upload_multipart_field(&state, &source, &safe_relative, &content_type, field)
+            .await
+        {
+            Ok(written) => {
                 state
-                    .record_audit(
-                        Some(&source),
-                        operator_id,
-                        "upload",
-                        &safe_relative,
-                        "",
-                        written,
-                        true,
-                        "",
-                    )
+                    .record_audit(AuditRecord {
+                        source: Some(&source),
+                        operator_id: Some(caller.user_id),
+                        action: "upload",
+                        path: &safe_relative,
+                        target_path: "",
+                        size_bytes: written as i64,
+                        succeeded: true,
+                        error_message: "",
+                    })
                     .await;
                 uploaded_items.push(json!({
                     "name": file_name,
                     "path": safe_relative,
                     "size_bytes": written,
-                    "public_url": build_public_url(&public_prefix, &safe_relative).unwrap_or_default()
+                    "public_url": build_public_url(&public_prefix, &safe_relative, false)
+                        .unwrap_or_default()
                 }));
             }
             Err((status, message)) => {
                 state
-                    .record_audit(
-                        Some(&source),
-                        operator_id,
-                        "upload",
-                        &safe_relative,
-                        "",
-                        0,
-                        false,
-                        &message,
-                    )
+                    .record_audit(AuditRecord {
+                        source: Some(&source),
+                        operator_id: Some(caller.user_id),
+                        action: "upload",
+                        path: &safe_relative,
+                        target_path: "",
+                        size_bytes: 0,
+                        succeeded: false,
+                        error_message: &message,
+                    })
                     .await;
                 return error_response(status, message);
             }
@@ -1648,9 +1376,15 @@ async fn upload_files(
 
 async fn download_file(
     State(state): State<Arc<FileCenterState>>,
+    headers: HeaderMap,
     Path(source_id): Path<i64>,
     Query(query): Query<EntryQuery>,
 ) -> Response {
+    if let Err((status, message)) =
+        authenticate_and_authorize(&state.pool, &headers, PERMISSION_VIEW).await
+    {
+        return error_response(status, message);
+    }
     let source = match fetch_source_by_id(&state.pool, source_id).await {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
@@ -1659,119 +1393,76 @@ async fn download_file(
         return error_response(StatusCode::FORBIDDEN, "该文件源已停用。");
     }
     let archive = matches!(
-        query.archive.as_deref().unwrap_or("").to_ascii_lowercase().as_str(),
+        query
+            .archive
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str(),
         "1" | "true" | "yes"
     );
     let inline = matches!(
-        query.inline.as_deref().unwrap_or("").to_ascii_lowercase().as_str(),
+        query
+            .inline
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str(),
         "1" | "true" | "yes"
     );
-    let relative = match normalize_relative_path(query.path.as_deref().unwrap_or("")) {
-        Ok(value) if !value.is_empty() || archive => value,
-        Ok(_) => return error_response(StatusCode::BAD_REQUEST, "文件路径不能为空。"),
-        Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
-    };
-    let base_name = relative.rsplit('/').next().filter(|value| !value.is_empty()).unwrap_or("root");
-    let file_name = if archive {
-        format!("{base_name}.zip")
-    } else {
-        base_name.to_string()
-    };
-
-    let (bytes, content_type) = match source.driver.as_str() {
-        "dufs" => {
-            let url = match build_dufs_url(&source.base_url, &source.root_path, &relative, archive) {
-                Ok(value) => value,
-                Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
-            };
-            let mut request = state.http_client.get(&url);
-            if archive {
-                request = request.query(&[("zip", "")]);
-            }
-            let request = match apply_dufs_auth(&state, &source, request).await {
-                Ok(builder) => builder,
-                Err((status, message)) => return error_response(status, message),
-            };
-            let response = match request.send().await {
-                Ok(result) => result,
-                Err(error) => {
-                    return error_response(
-                        StatusCode::BAD_GATEWAY,
-                        format!("下载文件失败：{error}"),
-                    );
-                }
-            };
-            let response = match check_dufs_response(response, "下载文件").await {
-                Ok(ok_response) => ok_response,
-                Err((status, message)) => return error_response(status, message),
-            };
-            let header_type = if archive {
-                "application/zip".to_string()
-            } else {
-                response
-                    .headers()
-                    .get(header::CONTENT_TYPE)
-                    .and_then(|value| value.to_str().ok())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| guess_content_type(&file_name))
-            };
-            let data = match response.bytes().await {
-                Ok(value) => value.to_vec(),
-                Err(error) => {
-                    return error_response(
-                        StatusCode::BAD_GATEWAY,
-                        format!("读取下载内容失败：{error}"),
-                    );
-                }
-            };
-            (data, header_type)
-        }
-        "local" => {
-            let file_path = state.resolve_local_root(&source).join(&relative);
-            match fs::read(&file_path) {
-                Ok(data) => (data, guess_content_type(&file_name)),
-                Err(_) => return error_response(StatusCode::NOT_FOUND, "目标文件不存在。"),
-            }
-        }
-        other => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                format!("当前 Worker 暂不支持 {other} 驱动下载文件。"),
-            );
-        }
+    let stream_download = match drivers::download_stream(
+        &state,
+        &source,
+        query.path.as_deref().unwrap_or(""),
+        archive,
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err((status, message)) => return error_response(status, message),
     };
 
     let mut response_headers = HeaderMap::new();
-    if let Ok(value) = HeaderValue::from_str(&content_type) {
+    if let Ok(value) = HeaderValue::from_str(&stream_download.content_type) {
         response_headers.insert(header::CONTENT_TYPE, value);
+    }
+    if let Some(length) = stream_download.content_length
+        && let Ok(value) = HeaderValue::from_str(&length.to_string())
+    {
+        response_headers.insert(header::CONTENT_LENGTH, value);
     }
     let disposition = if inline && !archive {
         "inline"
     } else {
         "attachment"
     };
-    let encoded_name = percent_encode_segment(&file_name);
+    let encoded_name = percent_encode_segment(&stream_download.file_name);
     if let Ok(value) = HeaderValue::from_str(&format!(
         "{disposition}; filename=\"{encoded_name}\"; filename*=UTF-8''{encoded_name}"
     )) {
         response_headers.insert(header::CONTENT_DISPOSITION, value);
     }
-    if file_name.to_ascii_lowercase().ends_with(".html")
-        || file_name.to_ascii_lowercase().ends_with(".htm")
-    {
+    let lower_name = stream_download.file_name.to_ascii_lowercase();
+    if lower_name.ends_with(".html") || lower_name.ends_with(".htm") {
         response_headers.insert(
             header::CONTENT_SECURITY_POLICY,
             HeaderValue::from_static("sandbox allow-scripts"),
         );
     }
-    (StatusCode::OK, response_headers, bytes).into_response()
+    (StatusCode::OK, response_headers, stream_download.body).into_response()
 }
 
 async fn read_text_content(
     State(state): State<Arc<FileCenterState>>,
+    headers: HeaderMap,
     Path(source_id): Path<i64>,
     Query(query): Query<EntryQuery>,
 ) -> Response {
+    if let Err((status, message)) =
+        authenticate_and_authorize(&state.pool, &headers, PERMISSION_VIEW).await
+    {
+        return error_response(status, message);
+    }
     let source = match fetch_source_by_id(&state.pool, source_id).await {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
@@ -1779,86 +1470,44 @@ async fn read_text_content(
     if !source.enabled {
         return error_response(StatusCode::FORBIDDEN, "该文件源已停用。");
     }
-    let relative = match normalize_relative_path(query.path.as_deref().unwrap_or("")) {
-        Ok(value) if !value.is_empty() => value,
-        Ok(_) => return error_response(StatusCode::BAD_REQUEST, "文件路径不能为空。"),
+    let relative = match normalize_relative_path(query.path.as_deref().unwrap_or(""), false) {
+        Ok(value) => value,
         Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
     };
-    let public_prefix = source.effective_public_prefix();
-    let content = match source.driver.as_str() {
-        "dufs" => {
-            let url = match build_dufs_url(&source.base_url, &source.root_path, &relative, false) {
-                Ok(value) => value,
-                Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
-            };
-            let request = state.http_client.get(&url);
-            let request = match apply_dufs_auth(&state, &source, request).await {
-                Ok(builder) => builder,
-                Err((status, message)) => return error_response(status, message),
-            };
-            let response = match request.send().await {
-                Ok(result) => result,
-                Err(error) => {
-                    return error_response(
-                        StatusCode::BAD_GATEWAY,
-                        format!("读取文件失败：{error}"),
-                    );
-                }
-            };
-            let response = match check_dufs_response(response, "读取文件").await {
-                Ok(ok_response) => ok_response,
-                Err((status, message)) => return error_response(status, message),
-            };
-            match response.text().await {
-                Ok(text) => text,
-                Err(error) => {
-                    return error_response(
-                        StatusCode::BAD_GATEWAY,
-                        format!("解析文本内容失败：{error}"),
-                    );
-                }
-            }
-        }
-        "local" => {
-            let file_path = state.resolve_local_root(&source).join(&relative);
-            match fs::read_to_string(&file_path) {
-                Ok(text) => text,
-                Err(_) => {
-                    return error_response(
-                        StatusCode::NOT_FOUND,
-                        "读取文本文件失败或文件不存在。",
-                    );
-                }
-            }
-        }
-        other => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                format!("当前 Worker 暂不支持 {other} 驱动读取文本。"),
-            );
-        }
+    let content = match drivers::read_text(&state, &source, &relative).await {
+        Ok(text) => text,
+        Err((status, message)) => return error_response(status, message),
     };
+    let public_prefix = source.effective_public_prefix();
     Json(json!({
         "path": relative,
         "content": content,
-        "public_url": build_public_url(&public_prefix, &relative).unwrap_or_default()
+        "public_url": build_public_url(&public_prefix, &relative, false).unwrap_or_default()
     }))
     .into_response()
-}
-
-#[derive(Deserialize)]
-struct WriteContentPayload {
-    path: String,
-    content: String,
 }
 
 async fn write_text_content(
     State(state): State<Arc<FileCenterState>>,
     headers: HeaderMap,
     Path(source_id): Path<i64>,
-    Json(payload): Json<WriteContentPayload>,
+    Query(query): Query<EntryQuery>,
+    Json(payload): Json<Value>,
 ) -> Response {
-    let operator_id = caller_user_id(&headers);
+    let caller = match authenticate_and_authorize(&state.pool, &headers, PERMISSION_WRITE).await {
+        Ok(user) => user,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let content = match payload.get("content").and_then(Value::as_str) {
+        Some(text) => text.to_string(),
+        None => return error_response(StatusCode::BAD_REQUEST, "文件内容必须是字符串。"),
+    };
+    let raw_path = payload
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .or(query.path.as_deref())
+        .unwrap_or("");
     let source = match fetch_source_by_id(&state.pool, source_id).await {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
@@ -1866,80 +1515,52 @@ async fn write_text_content(
     if !source.enabled || !source.allow_write {
         return error_response(StatusCode::FORBIDDEN, "当前文件源未开启写入权限。");
     }
-    let relative = match normalize_relative_path(&payload.path) {
-        Ok(value) if !value.is_empty() => value,
-        Ok(_) => return error_response(StatusCode::BAD_REQUEST, "文件路径不能为空。"),
-        Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
-    };
-    let size = payload.content.len() as i64;
-    let result = match source.driver.as_str() {
-        "dufs" => {
-            let url = match build_dufs_url(&source.base_url, &source.root_path, &relative, false) {
-                Ok(value) => value,
-                Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
-            };
-            let request = state
-                .http_client
-                .put(&url)
-                .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-                .body(payload.content.into_bytes());
-            let request = match apply_dufs_auth(&state, &source, request).await {
-                Ok(builder) => builder,
-                Err((status, message)) => return error_response(status, message),
-            };
-            match request.send().await {
-                Ok(response) => check_dufs_response(response, "写入文本文件").await.map(|_| ()),
-                Err(error) => Err((
-                    StatusCode::BAD_GATEWAY,
-                    format!("写入文本文件失败：{error}"),
-                )),
-            }
-        }
-        "local" => {
-            let destination = state.resolve_local_root(&source).join(&relative);
-            if let Some(parent) = destination.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            fs::write(&destination, payload.content.as_bytes()).map_err(|error| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("写入文本文件失败：{error}"),
-                )
-            })
-        }
-        other => Err((
-            StatusCode::BAD_REQUEST,
-            format!("当前 Worker 暂不支持 {other} 驱动写入文本。"),
-        )),
-    };
-    match result {
-        Ok(()) => {
+    let relative = match normalize_relative_path(raw_path, false) {
+        Ok(value) => value,
+        Err(message) => {
             state
-                .record_audit(
-                    Some(&source),
-                    operator_id,
-                    "edit",
-                    &relative,
-                    "",
-                    size,
-                    true,
-                    "",
-                )
+                .record_audit(AuditRecord {
+                    source: Some(&source),
+                    operator_id: Some(caller.user_id),
+                    action: "edit",
+                    path: raw_path,
+                    target_path: "",
+                    size_bytes: 0,
+                    succeeded: false,
+                    error_message: &message,
+                })
                 .await;
-            Json(json!({ "ok": true, "path": relative, "size_bytes": size })).into_response()
+            return error_response(StatusCode::BAD_REQUEST, message);
+        }
+    };
+    match drivers::write_text(&state, &source, &relative, content).await {
+        Ok(written) => {
+            state
+                .record_audit(AuditRecord {
+                    source: Some(&source),
+                    operator_id: Some(caller.user_id),
+                    action: "edit",
+                    path: &relative,
+                    target_path: "",
+                    size_bytes: written as i64,
+                    succeeded: true,
+                    error_message: "",
+                })
+                .await;
+            Json(json!({ "ok": true, "path": relative, "size_bytes": written })).into_response()
         }
         Err((status, message)) => {
             state
-                .record_audit(
-                    Some(&source),
-                    operator_id,
-                    "edit",
-                    &relative,
-                    "",
-                    0,
-                    false,
-                    &message,
-                )
+                .record_audit(AuditRecord {
+                    source: Some(&source),
+                    operator_id: Some(caller.user_id),
+                    action: "edit",
+                    path: &relative,
+                    target_path: "",
+                    size_bytes: 0,
+                    succeeded: false,
+                    error_message: &message,
+                })
                 .await;
             error_response(status, message)
         }
@@ -1958,7 +1579,10 @@ async fn move_entry(
     Path(source_id): Path<i64>,
     Json(payload): Json<MovePayload>,
 ) -> Response {
-    let operator_id = caller_user_id(&headers);
+    let caller = match authenticate_and_authorize(&state.pool, &headers, PERMISSION_WRITE).await {
+        Ok(user) => user,
+        Err((status, message)) => return error_response(status, message),
+    };
     let source = match fetch_source_by_id(&state.pool, source_id).await {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
@@ -1966,82 +1590,55 @@ async fn move_entry(
     if !source.enabled || !source.allow_write {
         return error_response(StatusCode::FORBIDDEN, "当前文件源未开启写入权限。");
     }
-    let source_relative = match normalize_relative_path(&payload.source_path) {
-        Ok(value) if !value.is_empty() => value,
-        Ok(_) => return error_response(StatusCode::BAD_REQUEST, "源路径不能为空。"),
-        Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
-    };
-    let target_relative = match normalize_relative_path(&payload.target_path) {
-        Ok(value) if !value.is_empty() => value,
-        Ok(_) => return error_response(StatusCode::BAD_REQUEST, "目标路径不能为空。"),
-        Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
-    };
-    let result = match source.driver.as_str() {
-        "dufs" => {
-            let source_url = match build_dufs_url(
-                &source.base_url,
-                &source.root_path,
-                &source_relative,
-                false,
-            ) {
-                Ok(value) => value,
-                Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
-            };
-            let target_url = match build_dufs_url(
-                &source.base_url,
-                &source.root_path,
-                &target_relative,
-                false,
-            ) {
-                Ok(value) => value,
-                Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
-            };
-            let method = Method::from_bytes(b"MOVE").unwrap();
-            let request = state
-                .http_client
-                .request(method, &source_url)
-                .header("Destination", target_url)
-                .header("Overwrite", "T");
-            let request = match apply_dufs_auth(&state, &source, request).await {
-                Ok(builder) => builder,
-                Err((status, message)) => return error_response(status, message),
-            };
-            match request.send().await {
-                Ok(response) => check_dufs_response(response, "移动或重命名").await.map(|_| ()),
-                Err(error) => Err((
-                    StatusCode::BAD_GATEWAY,
-                    format!("移动或重命名失败：{error}"),
-                )),
-            }
+    let source_relative = match normalize_relative_path(&payload.source_path, false) {
+        Ok(value) => value,
+        Err(message) => {
+            state
+                .record_audit(AuditRecord {
+                    source: Some(&source),
+                    operator_id: Some(caller.user_id),
+                    action: "move",
+                    path: &payload.source_path,
+                    target_path: &payload.target_path,
+                    size_bytes: 0,
+                    succeeded: false,
+                    error_message: &message,
+                })
+                .await;
+            return error_response(StatusCode::BAD_REQUEST, message);
         }
-        "local" => {
-            let root = state.resolve_local_root(&source);
-            let source_absolute = root.join(&source_relative);
-            let target_absolute = root.join(&target_relative);
-            if let Some(parent) = target_absolute.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            fs::rename(&source_absolute, &target_absolute)
-                .map_err(|error| (StatusCode::BAD_REQUEST, format!("移动文件失败：{error}")))
-        }
-        other => Err((
-            StatusCode::BAD_REQUEST,
-            format!("当前 Worker 暂不支持 {other} 驱动移动文件。"),
-        )),
     };
-    match result {
+    let target_relative = match normalize_relative_path(&payload.target_path, false) {
+        Ok(value) => value,
+        Err(message) => {
+            state
+                .record_audit(AuditRecord {
+                    source: Some(&source),
+                    operator_id: Some(caller.user_id),
+                    action: "move",
+                    path: &source_relative,
+                    target_path: &payload.target_path,
+                    size_bytes: 0,
+                    succeeded: false,
+                    error_message: &message,
+                })
+                .await;
+            return error_response(StatusCode::BAD_REQUEST, message);
+        }
+    };
+    match drivers::move_entry(&state, &source, &source_relative, &target_relative).await {
         Ok(()) => {
             state
-                .record_audit(
-                    Some(&source),
-                    operator_id,
-                    "move",
-                    &source_relative,
-                    &target_relative,
-                    0,
-                    true,
-                    "",
-                )
+                .record_audit(AuditRecord {
+                    source: Some(&source),
+                    operator_id: Some(caller.user_id),
+                    action: "move",
+                    path: &source_relative,
+                    target_path: &target_relative,
+                    size_bytes: 0,
+                    succeeded: true,
+                    error_message: "",
+                })
                 .await;
             Json(json!({
                 "ok": true,
@@ -2052,16 +1649,16 @@ async fn move_entry(
         }
         Err((status, message)) => {
             state
-                .record_audit(
-                    Some(&source),
-                    operator_id,
-                    "move",
-                    &source_relative,
-                    &target_relative,
-                    0,
-                    false,
-                    &message,
-                )
+                .record_audit(AuditRecord {
+                    source: Some(&source),
+                    operator_id: Some(caller.user_id),
+                    action: "move",
+                    path: &source_relative,
+                    target_path: &target_relative,
+                    size_bytes: 0,
+                    succeeded: false,
+                    error_message: &message,
+                })
                 .await;
             error_response(status, message)
         }
@@ -2073,8 +1670,26 @@ async fn delete_entry(
     headers: HeaderMap,
     Path(source_id): Path<i64>,
     Query(query): Query<EntryQuery>,
+    body_bytes: Bytes,
 ) -> Response {
-    let operator_id = caller_user_id(&headers);
+    let caller = match authenticate_and_authorize(&state.pool, &headers, PERMISSION_DELETE).await {
+        Ok(user) => user,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let body_path = if query.path.as_deref().unwrap_or("").trim().is_empty() && !body_bytes.is_empty()
+    {
+        serde_json::from_slice::<Value>(&body_bytes)
+            .ok()
+            .and_then(|value| value.get("path").and_then(Value::as_str).map(str::to_string))
+    } else {
+        None
+    };
+    let raw_path = query
+        .path
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .or(body_path.as_deref())
+        .unwrap_or("");
     let source = match fetch_source_by_id(&state.pool, source_id).await {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
@@ -2082,73 +1697,52 @@ async fn delete_entry(
     if !source.enabled || !source.allow_delete {
         return error_response(StatusCode::FORBIDDEN, "当前文件源未开启删除权限。");
     }
-    let relative = match normalize_relative_path(query.path.as_deref().unwrap_or("")) {
-        Ok(value) if !value.is_empty() => value,
-        Ok(_) => return error_response(StatusCode::BAD_REQUEST, "删除路径不能为空。"),
-        Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
-    };
-    let result = match source.driver.as_str() {
-        "dufs" => {
-            let url = match build_dufs_url(&source.base_url, &source.root_path, &relative, false) {
-                Ok(value) => value,
-                Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
-            };
-            let request = state.http_client.delete(&url);
-            let request = match apply_dufs_auth(&state, &source, request).await {
-                Ok(builder) => builder,
-                Err((status, message)) => return error_response(status, message),
-            };
-            match request.send().await {
-                Ok(response) if response.status() == reqwest::StatusCode::NOT_FOUND => Ok(()),
-                Ok(response) => check_dufs_response(response, "删除").await.map(|_| ()),
-                Err(error) => Err((
-                    StatusCode::BAD_GATEWAY,
-                    format!("删除目标失败：{error}"),
-                )),
-            }
+    let relative = match normalize_relative_path(raw_path, false) {
+        Ok(value) => value,
+        Err(message) => {
+            state
+                .record_audit(AuditRecord {
+                    source: Some(&source),
+                    operator_id: Some(caller.user_id),
+                    action: "delete",
+                    path: raw_path,
+                    target_path: "",
+                    size_bytes: 0,
+                    succeeded: false,
+                    error_message: &message,
+                })
+                .await;
+            return error_response(StatusCode::BAD_REQUEST, message);
         }
-        "local" => {
-            let target = state.resolve_local_root(&source).join(&relative);
-            let removed = if target.is_dir() {
-                fs::remove_dir_all(&target)
-            } else {
-                fs::remove_file(&target)
-            };
-            removed.map_err(|error| (StatusCode::BAD_REQUEST, format!("删除失败：{error}")))
-        }
-        other => Err((
-            StatusCode::BAD_REQUEST,
-            format!("当前 Worker 暂不支持 {other} 驱动删除文件。"),
-        )),
     };
-    match result {
+    match drivers::delete_entry(&state, &source, &relative).await {
         Ok(()) => {
             state
-                .record_audit(
-                    Some(&source),
-                    operator_id,
-                    "delete",
-                    &relative,
-                    "",
-                    0,
-                    true,
-                    "",
-                )
+                .record_audit(AuditRecord {
+                    source: Some(&source),
+                    operator_id: Some(caller.user_id),
+                    action: "delete",
+                    path: &relative,
+                    target_path: "",
+                    size_bytes: 0,
+                    succeeded: true,
+                    error_message: "",
+                })
                 .await;
             Json(json!({ "ok": true, "path": relative })).into_response()
         }
         Err((status, message)) => {
             state
-                .record_audit(
-                    Some(&source),
-                    operator_id,
-                    "delete",
-                    &relative,
-                    "",
-                    0,
-                    false,
-                    &message,
-                )
+                .record_audit(AuditRecord {
+                    source: Some(&source),
+                    operator_id: Some(caller.user_id),
+                    action: "delete",
+                    path: &relative,
+                    target_path: "",
+                    size_bytes: 0,
+                    succeeded: false,
+                    error_message: &message,
+                })
                 .await;
             error_response(status, message)
         }
@@ -2162,8 +1756,14 @@ struct AuditLogQuery {
 
 async fn list_audit_logs(
     State(state): State<Arc<FileCenterState>>,
+    headers: HeaderMap,
     Query(query): Query<AuditLogQuery>,
 ) -> Response {
+    if let Err((status, message)) =
+        authenticate_and_authorize(&state.pool, &headers, PERMISSION_VIEW).await
+    {
+        return error_response(status, message);
+    }
     let rows = match sqlx::query(
         "SELECT l.id::bigint AS id,
                 l.source_id::bigint AS source_id,
@@ -2238,72 +1838,132 @@ async fn internal_execute_component(
     Path(component_code): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
+    if let Err((status, message)) = verify_internal_token(&headers, &state.internal_token) {
+        return error_response(status, message);
+    }
+    let operator_id = extract_optional_caller_user_id(&headers);
     let inputs = body.get("inputs").cloned().unwrap_or_else(|| json!({}));
     let source_slug = inputs.get("source_slug").and_then(Value::as_str);
     let source = match fetch_source_by_slug_or_default(&state.pool, source_slug).await {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
     };
+    let public_prefix = source.effective_public_prefix();
     match component_code.as_str() {
         "file_center_list" => {
-            let path = inputs
+            let raw_path = inputs
                 .get("relative_path")
                 .or_else(|| inputs.get("path"))
                 .and_then(Value::as_str)
-                .map(str::to_string);
-            list_entries(
-                State(state),
-                Path(source.id),
-                Query(EntryQuery {
-                    path,
-                    search: None,
-                    page: None,
-                    page_size: None,
-                    archive: None,
-                    inline: None,
-                }),
-            )
-            .await
+                .unwrap_or("");
+            let search = inputs.get("search").and_then(Value::as_str).unwrap_or("");
+            let page = match parse_positive_int_from_json(inputs.get("page"), 1, "页码") {
+                Ok(value) => value,
+                Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
+            };
+            let page_size = match parse_positive_int_from_json(
+                inputs.get("page_size"),
+                DEFAULT_ENTRIES_PAGE_SIZE,
+                "每页条数",
+            ) {
+                Ok(value) => value,
+                Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
+            };
+            match drivers::list_directory(&state, &source, raw_path, search).await {
+                Ok(listing) => {
+                    let (page_entries, pagination) =
+                        paginate_entries(listing.entries, page, page_size);
+                    Json(json!({
+                        "source_slug": source.slug,
+                        "path": listing.path,
+                        "entries": page_entries,
+                        "pagination": pagination
+                    }))
+                    .into_response()
+                }
+                Err((status, message)) => error_response(status, message),
+            }
         }
         "file_center_upload" => {
-            let path = inputs
+            if !source.allow_write {
+                return error_response(StatusCode::FORBIDDEN, "当前文件源未开启写入权限。");
+            }
+            let raw_path = inputs
                 .get("relative_path")
                 .or_else(|| inputs.get("path"))
                 .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
+                .unwrap_or("");
+            let clean_path = match normalize_relative_path(raw_path, false) {
+                Ok(value) => value,
+                Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
+            };
             let content = inputs
                 .get("content")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            write_text_content(
-                State(state),
-                headers,
-                Path(source.id),
-                Json(WriteContentPayload { path, content }),
-            )
-            .await
+            match drivers::write_text(&state, &source, &clean_path, content).await {
+                Ok(written) => {
+                    state
+                        .record_audit(AuditRecord {
+                            source: Some(&source),
+                            operator_id,
+                            action: "upload",
+                            path: &clean_path,
+                            target_path: "",
+                            size_bytes: written as i64,
+                            succeeded: true,
+                            error_message: "",
+                        })
+                        .await;
+                    Json(json!({
+                        "ok": true,
+                        "source_slug": source.slug,
+                        "path": clean_path,
+                        "size_bytes": written,
+                        "public_url": build_public_url(&public_prefix, &clean_path, false)
+                            .unwrap_or_default()
+                    }))
+                    .into_response()
+                }
+                Err((status, message)) => {
+                    state
+                        .record_audit(AuditRecord {
+                            source: Some(&source),
+                            operator_id,
+                            action: "upload",
+                            path: &clean_path,
+                            target_path: "",
+                            size_bytes: 0,
+                            succeeded: false,
+                            error_message: &message,
+                        })
+                        .await;
+                    error_response(status, message)
+                }
+            }
         }
         "file_center_download" => {
-            let path = inputs
+            let raw_path = inputs
                 .get("relative_path")
                 .or_else(|| inputs.get("path"))
                 .and_then(Value::as_str)
-                .map(str::to_string);
-            read_text_content(
-                State(state),
-                Path(source.id),
-                Query(EntryQuery {
-                    path,
-                    search: None,
-                    page: None,
-                    page_size: None,
-                    archive: None,
-                    inline: None,
-                }),
-            )
-            .await
+                .unwrap_or("");
+            let clean_path = match normalize_relative_path(raw_path, false) {
+                Ok(value) => value,
+                Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
+            };
+            match drivers::read_text(&state, &source, &clean_path).await {
+                Ok(content) => Json(json!({
+                    "source_slug": source.slug,
+                    "path": clean_path,
+                    "content": content,
+                    "public_url": build_public_url(&public_prefix, &clean_path, false)
+                        .unwrap_or_default()
+                }))
+                .into_response(),
+                Err((status, message)) => error_response(status, message),
+            }
         }
         other => error_response(StatusCode::NOT_FOUND, format!("未知文件中心组件：{other}")),
     }
@@ -2311,9 +1971,18 @@ async fn internal_execute_component(
 
 async fn internal_call_mcp(
     State(state): State<Arc<FileCenterState>>,
+    headers: HeaderMap,
     Path(tool_name): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
+    if let Err((status, message)) = verify_internal_token(&headers, &state.internal_token) {
+        return error_response(status, message);
+    }
+    if let Err((status, message)) =
+        authenticate_and_authorize(&state.pool, &headers, PERMISSION_VIEW).await
+    {
+        return error_response(status, message);
+    }
     let arguments = body.get("arguments").cloned().unwrap_or_else(|| json!({}));
     let source_slug = arguments
         .get("source_slug")
@@ -2323,53 +1992,77 @@ async fn internal_call_mcp(
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
     };
-    let path = arguments
-        .get("path")
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    let public_prefix = source.effective_public_prefix();
+    let raw_path = arguments.get("path").and_then(Value::as_str).unwrap_or("");
     match tool_name.as_str() {
         "file_center_list" => {
             let search = arguments
                 .get("search")
                 .and_then(Value::as_str)
-                .map(str::to_string);
-            list_entries(
-                State(state),
-                Path(source.id),
-                Query(EntryQuery {
-                    path,
-                    search,
-                    page: None,
-                    page_size: None,
-                    archive: None,
-                    inline: None,
-                }),
-            )
-            .await
+                .unwrap_or("");
+            let page = match parse_positive_int_from_json(arguments.get("page"), 1, "页码") {
+                Ok(value) => value,
+                Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
+            };
+            let page_size = match parse_positive_int_from_json(
+                arguments.get("page_size"),
+                MAX_ENTRIES_PAGE_SIZE,
+                "每页条数",
+            ) {
+                Ok(value) => value,
+                Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
+            };
+            match drivers::list_directory(&state, &source, raw_path, search).await {
+                Ok(listing) => {
+                    let (page_entries, pagination) =
+                        paginate_entries(listing.entries, page, page_size);
+                    Json(json!({
+                        "source_slug": source.slug,
+                        "path": listing.path,
+                        "entries": page_entries,
+                        "pagination": pagination
+                    }))
+                    .into_response()
+                }
+                Err((status, message)) => error_response(status, message),
+            }
         }
         "file_center_read_text" => {
-            read_text_content(
-                State(state),
-                Path(source.id),
-                Query(EntryQuery {
-                    path,
-                    search: None,
-                    page: None,
-                    page_size: None,
-                    archive: None,
-                    inline: None,
-                }),
-            )
-            .await
+            let clean_path = match normalize_relative_path(raw_path, false) {
+                Ok(value) => value,
+                Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
+            };
+            match drivers::read_text(&state, &source, &clean_path).await {
+                Ok(content) => Json(json!({
+                    "source_slug": source.slug,
+                    "path": clean_path,
+                    "public_url": build_public_url(&public_prefix, &clean_path, false)
+                        .unwrap_or_default(),
+                    "content": content
+                }))
+                .into_response(),
+                Err((status, message)) => error_response(status, message),
+            }
         }
         "file_center_get_url" => {
-            let prefix = source.effective_public_prefix();
-            match build_public_url(&prefix, path.as_deref().unwrap_or("")) {
-                Ok(url) => Json(json!({ "url": url, "source_slug": source.slug })).into_response(),
+            let clean_path = match normalize_relative_path(raw_path, true) {
+                Ok(value) => value,
+                Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
+            };
+            match build_public_url(&public_prefix, &clean_path, false) {
+                Ok(public_url) => Json(json!({
+                    "source_slug": source.slug,
+                    "path": clean_path,
+                    "public_url": public_url
+                }))
+                .into_response(),
                 Err(message) => error_response(StatusCode::BAD_REQUEST, message),
             }
         }
-        other => error_response(StatusCode::NOT_FOUND, format!("未知文件中心 MCP 工具：{other}")),
+        other => error_response(
+            StatusCode::NOT_FOUND,
+            format!("未知文件中心 MCP 工具：{other}"),
+        ),
     }
 }
 
@@ -2379,13 +2072,22 @@ async fn internal_call_service(
     Path(service_name): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
+    if let Err((status, message)) = verify_internal_token(&headers, &state.internal_token) {
+        return error_response(status, message);
+    }
+    if service_name != "file_center.storage" {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            format!("未知文件中心跨插件服务：{service_name}"),
+        );
+    }
     let method = body
         .get("method")
         .and_then(Value::as_str)
         .unwrap_or_default();
     let payload = body.get("payload").cloned().unwrap_or_else(|| json!({}));
-    match (service_name.as_str(), method) {
-        ("file_center.storage", "list_sources") => {
+    match method {
+        "list_sources" => {
             let rows = match sqlx::query(
                 "SELECT id::bigint AS id, name, slug, driver, base_url, public_url_prefix,
                         allow_write, allow_delete, is_default
@@ -2422,159 +2124,229 @@ async fn internal_call_service(
                 .collect();
             Json(Value::Array(items)).into_response()
         }
-        ("file_center.storage", "resolve_source_slug") => {
+        "resolve_source_slug" => {
             let slug = payload.get("source_slug").and_then(Value::as_str);
             match fetch_source_by_slug_or_default(&state.pool, slug).await {
                 Ok(source) => Json(json!({ "source_slug": source.slug })).into_response(),
                 Err((status, message)) => error_response(status, message),
             }
         }
-        ("file_center.storage", "list") => {
-            let source = if let Some(source_id) = payload.get("source_id").and_then(Value::as_i64) {
-                fetch_source_by_id(&state.pool, source_id).await
-            } else {
-                fetch_source_by_slug_or_default(
-                    &state.pool,
-                    payload.get("source_slug").and_then(Value::as_str),
-                )
-                .await
-            };
-            let source = match source {
-                Ok(record) => record,
-                Err((status, message)) => return error_response(status, message),
-            };
-            let path = payload.get("path").and_then(Value::as_str).map(str::to_string);
-            list_entries(
-                State(state),
-                Path(source.id),
-                Query(EntryQuery {
-                    path,
-                    search: None,
-                    page: None,
-                    page_size: None,
-                    archive: None,
-                    inline: None,
-                }),
-            )
-            .await
-        }
-        ("file_center.storage", "read_text") => {
-            let source = if let Some(source_id) = payload.get("source_id").and_then(Value::as_i64) {
-                fetch_source_by_id(&state.pool, source_id).await
-            } else {
-                fetch_source_by_slug_or_default(
-                    &state.pool,
-                    payload.get("source_slug").and_then(Value::as_str),
-                )
-                .await
-            };
-            let source = match source {
-                Ok(record) => record,
-                Err((status, message)) => return error_response(status, message),
-            };
-            let path = payload.get("path").and_then(Value::as_str).map(str::to_string);
-            read_text_content(
-                State(state),
-                Path(source.id),
-                Query(EntryQuery {
-                    path,
-                    search: None,
-                    page: None,
-                    page_size: None,
-                    archive: None,
-                    inline: None,
-                }),
-            )
-            .await
-        }
-        ("file_center.storage", "write_text") => {
-            let source = if let Some(source_id) = payload.get("source_id").and_then(Value::as_i64) {
-                fetch_source_by_id(&state.pool, source_id).await
-            } else {
-                fetch_source_by_slug_or_default(
-                    &state.pool,
-                    payload.get("source_slug").and_then(Value::as_str),
-                )
-                .await
-            };
-            let source = match source {
-                Ok(record) => record,
-                Err((status, message)) => return error_response(status, message),
-            };
-            let path = payload
-                .get("path")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let content = payload
-                .get("content")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            write_text_content(
-                State(state),
-                headers,
-                Path(source.id),
-                Json(WriteContentPayload { path, content }),
-            )
-            .await
-        }
-        ("file_center.storage", "presign")
-        | ("file_center.storage", "get_url")
-        | ("file_center.storage", "get_public_url") => {
-            let source = if let Some(source_id) = payload.get("source_id").and_then(Value::as_i64) {
-                fetch_source_by_id(&state.pool, source_id).await
-            } else {
-                fetch_source_by_slug_or_default(
-                    &state.pool,
-                    payload.get("source_slug").and_then(Value::as_str),
-                )
-                .await
-            };
-            let source = match source {
-                Ok(record) => record,
-                Err((status, message)) => return error_response(status, message),
-            };
-            let path = payload
-                .get("path")
-                .or_else(|| payload.get("relative_path"))
+        "get_browser_link" => {
+            let raw_path = payload
+                .get("relative_path")
+                .or_else(|| payload.get("path"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            match build_public_url(&source.effective_public_prefix(), path) {
-                Ok(url) => Json(json!({
-                    "url": url,
-                    "source_id": source.id,
-                    "source_slug": source.slug
-                }))
-                .into_response(),
+            let explicit_slug = payload
+                .get("source_slug")
+                .or_else(|| payload.get("source"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            let resolved_slug = match explicit_slug {
+                Some(slug) => slug.to_string(),
+                None => match fetch_source_by_slug_or_default(&state.pool, None).await {
+                    Ok(source) => source.slug,
+                    Err((status, message)) => return error_response(status, message),
+                },
+            };
+            match build_browser_link(&resolved_slug, raw_path) {
+                Ok(link) => Json(link).into_response(),
                 Err(message) => error_response(StatusCode::BAD_REQUEST, message),
             }
         }
-        _ => error_response(
-            StatusCode::NOT_FOUND,
-            format!("未知文件中心跨插件服务调用：{service_name}.{method}"),
-        ),
+        "delete" => {
+            let explicit_slug = payload
+                .get("source_slug")
+                .or_else(|| payload.get("source"))
+                .and_then(Value::as_str);
+            let source = match fetch_enabled_source_optional(&state.pool, explicit_slug).await {
+                Ok(Some(record)) => record,
+                Ok(None) => {
+                    return Json(json!({ "ok": true, "deleted": false })).into_response();
+                }
+                Err((status, message)) => return error_response(status, message),
+            };
+            match storage_service::execute_storage_source_method(&state, &source, "delete", &payload)
+                .await
+            {
+                Ok(value) => Json(value).into_response(),
+                Err((status, message)) => error_response(status, message),
+            }
+        }
+        "get_public_url" => {
+            let explicit_slug = payload
+                .get("source_slug")
+                .or_else(|| payload.get("source"))
+                .and_then(Value::as_str);
+            let source = if payload.get("source_id").and_then(Value::as_i64).is_some() {
+                match resolve_service_source(&state.pool, &payload).await {
+                    Ok(record) => Some(record),
+                    Err((status, message)) => return error_response(status, message),
+                }
+            } else {
+                match fetch_enabled_source_optional(&state.pool, explicit_slug).await {
+                    Ok(record) => record,
+                    Err((status, message)) => return error_response(status, message),
+                }
+            };
+            let Some(record) = source else {
+                return Json(json!({
+                    "public_url": "",
+                    "url": "",
+                    "source_slug": explicit_slug.unwrap_or("")
+                }))
+                .into_response();
+            };
+            match storage_service::execute_storage_source_method(
+                &state,
+                &record,
+                "get_public_url",
+                &payload,
+            )
+            .await
+            {
+                Ok(value) => Json(value).into_response(),
+                Err((status, message)) => error_response(status, message),
+            }
+        }
+        _ => {
+            let source = match resolve_service_source(&state.pool, &payload).await {
+                Ok(record) => record,
+                Err((status, message)) => return error_response(status, message),
+            };
+            match storage_service::execute_storage_source_method(&state, &source, method, &payload)
+                .await
+            {
+                Ok(value) => Json(value).into_response(),
+                Err((status, message)) => error_response(status, message),
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::io::Cursor;
 
-    #[test]
-    fn normalizes_paths_and_blocks_traversal() {
-        assert_eq!(normalize_relative_path("/a/b/c.txt").unwrap(), "a/b/c.txt");
-        assert_eq!(normalize_relative_path("a\\b\\./c").unwrap(), "a/b/c");
-        assert!(normalize_relative_path("../../secret.txt").is_err());
-        assert!(normalize_relative_path("C:\\windows\\system.ini").is_err());
-        assert!(normalize_relative_path("bad\0path").is_err());
+    use axum::body::{Body, to_bytes};
+    use axum::http::Request;
+    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+    use sqlx::postgres::PgPoolOptions;
+    use tower::ServiceExt;
+    use zip::ZipArchive;
+
+    struct TemporaryDirectory {
+        path: PathBuf,
+    }
+
+    impl TemporaryDirectory {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "tasknexus-fc-{label}-{}",
+                uuid::Uuid::now_v7().simple()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TemporaryDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn create_test_state(data_dir: PathBuf, internal_token: &str) -> Arc<FileCenterState> {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://postgres:postgres@127.0.0.1:5432/postgres")
+            .unwrap();
+        Arc::new(FileCenterState::new(
+            pool,
+            String::new(),
+            internal_token.to_string(),
+            data_dir,
+        ))
+    }
+
+    fn create_local_source(root_path: &std::path::Path, public_prefix: &str) -> FileSourceRow {
+        let now = Utc::now();
+        FileSourceRow {
+            id: 7,
+            name: "测试本地目录".to_string(),
+            slug: "local-test".to_string(),
+            driver: "local".to_string(),
+            base_url: String::new(),
+            host: String::new(),
+            port: 22,
+            username: String::new(),
+            encrypted_secret: String::new(),
+            root_path: root_path.to_string_lossy().to_string(),
+            public_url_prefix: public_prefix.to_string(),
+            allow_write: true,
+            allow_delete: true,
+            is_default: true,
+            enabled: true,
+            description: String::new(),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn create_dufs_source(base_url: &str, public_prefix: &str) -> FileSourceRow {
+        let now = Utc::now();
+        FileSourceRow {
+            id: 8,
+            name: "测试 dufs".to_string(),
+            slug: "dl-gem-io".to_string(),
+            driver: "dufs".to_string(),
+            base_url: base_url.to_string(),
+            host: String::new(),
+            port: 22,
+            username: String::new(),
+            encrypted_secret: String::new(),
+            root_path: "/".to_string(),
+            public_url_prefix: public_prefix.to_string(),
+            allow_write: true,
+            allow_delete: true,
+            is_default: true,
+            enabled: true,
+            description: String::new(),
+            created_at: now,
+            updated_at: now,
+        }
     }
 
     #[test]
-    fn builds_public_and_dufs_urls() {
+    fn normalizes_paths_and_blocks_traversal() {
+        assert_eq!(normalize_relative_path("/a/b/c.txt", true).unwrap(), "a/b/c.txt");
+        assert_eq!(normalize_relative_path("a\\b\\./c", false).unwrap(), "a/b/c");
+        assert_eq!(normalize_relative_path("", true).unwrap(), "");
+        assert!(normalize_relative_path("", false).is_err());
+        assert!(normalize_relative_path("../../secret.txt", true).is_err());
+        assert!(normalize_relative_path("foo/../../bar", true).is_err());
+        assert!(normalize_relative_path("C:\\windows\\system.ini", true).is_err());
+        assert!(normalize_relative_path("bad\0path", true).is_err());
+    }
+
+    #[test]
+    fn builds_public_and_dufs_urls_matching_python() {
+        assert_eq!(build_public_url("", "videos/demo.mp4", false).unwrap(), "");
+        assert_eq!(build_public_url("   ", "videos/demo.mp4", true).unwrap(), "");
         assert_eq!(
-            build_public_url("http://dl.gem.io/", "android/dev/app 1.apk").unwrap(),
+            build_public_url("http://dl.gem.io/", "", true).unwrap(),
+            "http://dl.gem.io/"
+        );
+        assert_eq!(
+            build_public_url("http://dl.gem.io/", "android/dev/app 1.apk", false).unwrap(),
             "http://dl.gem.io/android/dev/app%201.apk"
+        );
+        assert_eq!(
+            build_public_url("http://dl.gem.io/", "android/dev", true).unwrap(),
+            "http://dl.gem.io/android/dev/"
         );
         assert_eq!(
             build_dufs_url("http://dl.gem.io/", "/", "build-cache/android", true).unwrap(),
@@ -2584,7 +2356,986 @@ mod tests {
     }
 
     #[test]
-    fn serializes_source_without_secret_leakage() {
+    fn decodes_percent_encoded_username_and_enforces_internal_token() {
+        assert_eq!(
+            decode_http_header_value("%E6%9E%97%E7%BA%AF%E6%9D%B0"),
+            "林纯杰"
+        );
+        assert_eq!(decode_http_header_value("alice%20chen"), "alice chen");
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-tasknexus-username",
+            HeaderValue::from_static("%E6%9E%97%E7%BA%AF%E6%9D%B0"),
+        );
+        assert_eq!(extract_caller_username(&headers).as_deref(), Some("林纯杰"));
+        assert!(extract_caller_user_id(&headers).is_err());
+
+        assert!(verify_internal_token(&headers, "").is_err());
+        assert!(verify_internal_token(&headers, "secret-token").is_err());
+        headers.insert(
+            "x-tasknexus-plugin-token",
+            HeaderValue::from_static("wrong-token"),
+        );
+        assert!(verify_internal_token(&headers, "secret-token").is_err());
+        headers.insert(
+            "x-tasknexus-plugin-token",
+            HeaderValue::from_static("secret-token"),
+        );
+        assert!(verify_internal_token(&headers, "secret-token").is_ok());
+    }
+
+    #[test]
+    fn evaluates_rbac_permissions_and_overrides() {
+        let empty_policy = PluginAccessPolicy::default();
+        let empty_matrix = BTreeMap::new();
+
+        let reporter = CallerContext {
+            user_id: 10,
+            username: "reporter".to_string(),
+            platform_role: "REPORTER".to_string(),
+            is_superuser: false,
+            is_active: true,
+        };
+        assert!(evaluate_platform_permission(&reporter, PERMISSION_VIEW, &empty_policy, &empty_matrix).is_ok());
+        assert!(evaluate_platform_permission(&reporter, PERMISSION_WRITE, &empty_policy, &empty_matrix).is_err());
+        assert!(evaluate_platform_permission(&reporter, PERMISSION_DELETE, &empty_policy, &empty_matrix).is_err());
+        assert!(evaluate_platform_permission(&reporter, PERMISSION_MANAGE, &empty_policy, &empty_matrix).is_err());
+
+        let developer = CallerContext {
+            user_id: 11,
+            username: "dev".to_string(),
+            platform_role: "DEVELOPER".to_string(),
+            is_superuser: false,
+            is_active: true,
+        };
+        assert!(evaluate_platform_permission(&developer, PERMISSION_VIEW, &empty_policy, &empty_matrix).is_ok());
+        assert!(evaluate_platform_permission(&developer, PERMISSION_WRITE, &empty_policy, &empty_matrix).is_ok());
+        assert!(evaluate_platform_permission(&developer, PERMISSION_DELETE, &empty_policy, &empty_matrix).is_err());
+        assert!(evaluate_platform_permission(&developer, PERMISSION_MANAGE, &empty_policy, &empty_matrix).is_err());
+
+        let maintainer = CallerContext {
+            user_id: 12,
+            username: "maintainer".to_string(),
+            platform_role: "MAINTAINER".to_string(),
+            is_superuser: false,
+            is_active: true,
+        };
+        assert!(evaluate_platform_permission(&maintainer, PERMISSION_DELETE, &empty_policy, &empty_matrix).is_ok());
+        assert!(evaluate_platform_permission(&maintainer, PERMISSION_MANAGE, &empty_policy, &empty_matrix).is_err());
+
+        let owner = CallerContext {
+            user_id: 13,
+            username: "owner".to_string(),
+            platform_role: "OWNER".to_string(),
+            is_superuser: false,
+            is_active: true,
+        };
+        assert!(evaluate_platform_permission(&owner, PERMISSION_MANAGE, &empty_policy, &empty_matrix).is_ok());
+
+        let inactive = CallerContext {
+            user_id: 14,
+            username: "disabled".to_string(),
+            platform_role: "OWNER".to_string(),
+            is_superuser: true,
+            is_active: false,
+        };
+        assert_eq!(
+            evaluate_platform_permission(&inactive, PERMISSION_VIEW, &empty_policy, &empty_matrix)
+                .unwrap_err()
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+
+        let mut action_permissions = BTreeMap::new();
+        action_permissions.insert(
+            PERMISSION_WRITE.to_string(),
+            ActionRule {
+                allowed_roles: vec!["MAINTAINER".to_string()],
+                allowed_user_ids: vec![10],
+            },
+        );
+        let custom_policy = PluginAccessPolicy {
+            allowed_roles: vec!["REPORTER".to_string(), "DEVELOPER".to_string()],
+            allowed_user_ids: vec![],
+            action_permissions,
+        };
+        assert!(evaluate_platform_permission(&reporter, PERMISSION_WRITE, &custom_policy, &empty_matrix).is_ok());
+        assert!(evaluate_platform_permission(&developer, PERMISSION_WRITE, &custom_policy, &empty_matrix).is_err());
+
+        let mut matrix_override = BTreeMap::new();
+        matrix_override.insert(PERMISSION_VIEW.to_string(), "DEVELOPER".to_string());
+        assert!(evaluate_platform_permission(&reporter, PERMISSION_VIEW, &empty_policy, &matrix_override).is_err());
+        assert!(evaluate_platform_permission(&developer, PERMISSION_VIEW, &empty_policy, &matrix_override).is_ok());
+    }
+
+    #[test]
+    fn guards_text_size_and_utf8_encoding() {
+        let valid = drivers::decode_utf8_text_checked(b"hello utf8".to_vec(), MAX_TEXT_EDIT_BYTES);
+        assert_eq!(valid.unwrap(), "hello utf8");
+
+        let invalid_utf8 =
+            drivers::decode_utf8_text_checked(vec![0xFF, 0xFE, 0x00], MAX_TEXT_EDIT_BYTES);
+        assert_eq!(invalid_utf8.unwrap_err().0, StatusCode::BAD_REQUEST);
+
+        let oversized = vec![b'a'; MAX_TEXT_EDIT_BYTES + 1];
+        let too_large = drivers::decode_utf8_text_checked(oversized, MAX_TEXT_EDIT_BYTES);
+        assert_eq!(too_large.unwrap_err().0, StatusCode::PAYLOAD_TOO_LARGE);
+
+        let oversized_string = "x".repeat(MAX_TEXT_EDIT_BYTES + 1);
+        assert_eq!(
+            drivers::validate_text_write_size(&oversized_string, MAX_TEXT_EDIT_BYTES)
+                .unwrap_err()
+                .0,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+    }
+
+    #[tokio::test]
+    async fn blocks_local_symlink_escape_and_disables_read_auto_mkdir() {
+        let root_temp = TemporaryDirectory::new("symlink-root");
+        let outside_temp = TemporaryDirectory::new("symlink-outside");
+        let secret_file = outside_temp.path.join("secret.txt");
+        fs::write(&secret_file, b"top-secret").unwrap();
+
+        let missing_dir = root_temp.path.join("does-not-exist");
+        assert_eq!(
+            drivers::local::test_connection(&missing_dir).unwrap_err().0,
+            StatusCode::NOT_FOUND
+        );
+        assert!(!missing_dir.exists());
+        assert_eq!(
+            drivers::local::list_directory(&root_temp.path, "", "missing-sub", "")
+                .unwrap_err()
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        assert!(!root_temp.path.join("missing-sub").exists());
+
+        let symlink_file = root_temp.path.join("escape-file.txt");
+        let symlink_dir = root_temp.path.join("escape-dir");
+        let dangling_symlink = root_temp.path.join("dangling-escape.txt");
+        let inside_dir = root_temp.path.join("inside");
+        fs::create_dir_all(&inside_dir).unwrap();
+        let inside_file = inside_dir.join("ok.txt");
+        fs::write(&inside_file, b"inside-ok").unwrap();
+        let safe_symlink = root_temp.path.join("safe-link.txt");
+        let safe_dir_symlink = root_temp.path.join("safe-dir-link");
+
+        #[cfg(unix)]
+        let symlink_created = std::os::unix::fs::symlink(&secret_file, &symlink_file).is_ok()
+            && std::os::unix::fs::symlink(&outside_temp.path, &symlink_dir).is_ok()
+            && std::os::unix::fs::symlink(
+                outside_temp.path.join("nonexistent.txt"),
+                &dangling_symlink,
+            )
+            .is_ok()
+            && std::os::unix::fs::symlink(&inside_file, &safe_symlink).is_ok()
+            && std::os::unix::fs::symlink(&inside_dir, &safe_dir_symlink).is_ok();
+        #[cfg(windows)]
+        let symlink_created = std::os::windows::fs::symlink_file(&secret_file, &symlink_file)
+            .is_ok()
+            && std::os::windows::fs::symlink_dir(&outside_temp.path, &symlink_dir).is_ok()
+            && std::os::windows::fs::symlink_file(
+                outside_temp.path.join("nonexistent.txt"),
+                &dangling_symlink,
+            )
+            .is_ok()
+            && std::os::windows::fs::symlink_file(&inside_file, &safe_symlink).is_ok()
+            && std::os::windows::fs::symlink_dir(&inside_dir, &safe_dir_symlink).is_ok();
+
+        assert!(symlink_created);
+
+        assert_eq!(
+            drivers::local::read_bytes(&root_temp.path, "escape-file.txt", None)
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            drivers::local::read_bytes(&root_temp.path, "escape-dir/secret.txt", None)
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            drivers::local::upload_bytes(&root_temp.path, "escape-dir/pwn.txt", b"evil")
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            drivers::local::upload_bytes(&root_temp.path, "dangling-escape.txt", b"evil")
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            drivers::local::delete_entry(&root_temp.path, "escape-file.txt")
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert!(!outside_temp.path.join("pwn.txt").exists());
+        assert!(!outside_temp.path.join("nonexistent.txt").exists());
+        assert!(secret_file.exists());
+
+        assert_eq!(
+            drivers::local::read_bytes(&root_temp.path, "safe-link.txt", None)
+                .await
+                .unwrap(),
+            b"inside-ok"
+        );
+        drivers::local::delete_entry(&root_temp.path, "safe-dir-link").unwrap();
+        assert!(inside_file.exists());
+
+        let listing = drivers::local::list_directory(&root_temp.path, "", "", "").unwrap();
+        assert!(
+            listing
+                .entries
+                .iter()
+                .all(|entry| !entry.name.contains("escape"))
+        );
+
+        let zip_stream = drivers::local::download_stream(&root_temp.path, "", true)
+            .await
+            .unwrap();
+        let zip_bytes = to_bytes(zip_stream.body, 1024 * 1024).await.unwrap();
+        let mut archive = ZipArchive::new(Cursor::new(zip_bytes)).unwrap();
+        for index in 0..archive.len() {
+            let name = archive.by_index(index).unwrap().name().to_string();
+            assert!(!name.contains("secret"));
+            assert!(!name.contains("escape"));
+        }
+    }
+
+    #[tokio::test]
+    async fn guards_large_and_binary_files_on_disk_and_streams_over_two_mib() {
+        let root_temp = TemporaryDirectory::new("text-and-stream");
+        let state = create_test_state(root_temp.path.clone(), "secret");
+        let source = create_local_source(&root_temp.path, "");
+
+        let three_mib = vec![b'z'; 3 * 1024 * 1024];
+        let written = drivers::upload_bytes(
+            &state,
+            &source,
+            "large.bin",
+            three_mib.clone(),
+            "application/octet-stream",
+        )
+        .await
+        .unwrap();
+        assert_eq!(written, 3 * 1024 * 1024);
+
+        let stream = drivers::download_stream(&state, &source, "large.bin", false)
+            .await
+            .unwrap();
+        assert_eq!(stream.content_length, Some(3 * 1024 * 1024));
+        let downloaded = to_bytes(stream.body, 4 * 1024 * 1024).await.unwrap();
+        assert_eq!(downloaded.len(), 3 * 1024 * 1024);
+
+        let over_five_mib = vec![b'a'; MAX_TEXT_EDIT_BYTES + 1];
+        drivers::local::upload_bytes(&root_temp.path, "huge.txt", &over_five_mib)
+            .await
+            .unwrap();
+        assert_eq!(
+            drivers::read_text(&state, &source, "huge.txt")
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert_eq!(
+            drivers::write_text(&state, &source, "huge-write.txt", "a".repeat(MAX_TEXT_EDIT_BYTES + 1))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+
+        drivers::local::upload_bytes(&root_temp.path, "binary.dat", &[0x80, 0xFF, 0x00, 0xFE])
+            .await
+            .unwrap();
+        assert_eq!(
+            drivers::read_text(&state, &source, "binary.dat")
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn exercises_dufs_driver_against_mock_http_server() {
+        use std::sync::Mutex;
+
+        let files = Arc::new(Mutex::new(BTreeMap::<String, Vec<u8>>::new()));
+        let files_clone = Arc::clone(&files);
+
+        let app = Router::new().fallback(move |request: axum::extract::Request| {
+            let store = Arc::clone(&files_clone);
+            async move {
+                let method = request.method().as_str().to_string();
+                let path = request.uri().path().trim_matches('/').to_string();
+                let query = request.uri().query().unwrap_or("").to_string();
+                let destination = request
+                    .headers()
+                    .get("destination")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_string);
+                match method.as_str() {
+                    "GET" if query.contains("json") => {
+                        let map = store.lock().unwrap();
+                        let paths: Vec<Value> = map
+                            .iter()
+                            .map(|(name, data)| {
+                                json!({
+                                    "path_type": "File",
+                                    "name": name,
+                                    "size": data.len(),
+                                    "mtime": 1700000000000i64
+                                })
+                            })
+                            .collect();
+                        Json(json!({
+                            "allow_upload": true,
+                            "allow_delete": true,
+                            "allow_search": true,
+                            "allow_archive": true,
+                            "auth": false,
+                            "paths": paths
+                        }))
+                        .into_response()
+                    }
+                    "GET" if query.contains("zip") => (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/zip")],
+                        b"PK-MOCK-ZIP".to_vec(),
+                    )
+                        .into_response(),
+                    "GET" => {
+                        let map = store.lock().unwrap();
+                        match map.get(&path) {
+                            Some(data) => (
+                                StatusCode::OK,
+                                [(header::CONTENT_LENGTH, data.len().to_string())],
+                                data.clone(),
+                            )
+                                .into_response(),
+                            None => StatusCode::NOT_FOUND.into_response(),
+                        }
+                    }
+                    "HEAD" => {
+                        let map = store.lock().unwrap();
+                        match map.get(&path) {
+                            Some(data) => (
+                                StatusCode::OK,
+                                [
+                                    (header::CONTENT_LENGTH, data.len().to_string()),
+                                    (header::CONTENT_TYPE, "text/plain".to_string()),
+                                ],
+                            )
+                                .into_response(),
+                            None => StatusCode::NOT_FOUND.into_response(),
+                        }
+                    }
+                    "PUT" => {
+                        let body = to_bytes(request.into_body(), 16 * 1024 * 1024)
+                            .await
+                            .unwrap()
+                            .to_vec();
+                        store.lock().unwrap().insert(path, body);
+                        StatusCode::CREATED.into_response()
+                    }
+                    "MKCOL" => StatusCode::CREATED.into_response(),
+                    "MOVE" => {
+                        let mut map = store.lock().unwrap();
+                        let target_key = destination
+                            .as_deref()
+                            .and_then(|url| url.split("://").nth(1))
+                            .and_then(|rest| rest.split_once('/'))
+                            .map(|(_, suffix)| suffix.trim_matches('/').to_string())
+                            .unwrap_or_default();
+                        if let Some(data) = map.remove(&path) {
+                            map.insert(target_key, data);
+                            StatusCode::NO_CONTENT.into_response()
+                        } else {
+                            StatusCode::NOT_FOUND.into_response()
+                        }
+                    }
+                    "DELETE" => {
+                        store.lock().unwrap().remove(&path);
+                        StatusCode::NO_CONTENT.into_response()
+                    }
+                    _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+                }
+            }
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let temp_directory = TemporaryDirectory::new("mock-dufs");
+        let state = create_test_state(temp_directory.path.clone(), "secret");
+        let base_url = format!("http://{address}/");
+        let source = create_dufs_source(&base_url, "");
+
+        let connection = drivers::test_connection(&state, &source).await.unwrap();
+        assert_eq!(connection["ok"], json!(true));
+        assert_eq!(connection["driver"], json!("dufs"));
+
+        drivers::create_directory(&state, &source, "runs/1").await.unwrap();
+        let written = drivers::upload_bytes(
+            &state,
+            &source,
+            "runs/1/log.txt",
+            b"0123456789abcdef".to_vec(),
+            "text/plain",
+        )
+        .await
+        .unwrap();
+        assert_eq!(written, 16);
+
+        let disk_file = temp_directory.path.join("stream.bin");
+        fs::write(&disk_file, b"streamed-from-disk").unwrap();
+        let uploaded_file = drivers::upload_file_path(
+            &state,
+            &source,
+            "runs/1/stream.bin",
+            &disk_file,
+            "application/octet-stream",
+        )
+        .await
+        .unwrap();
+        assert_eq!(uploaded_file, 18);
+
+        let capped = drivers::read_bytes(&state, &source, "runs/1/log.txt", Some(6))
+            .await
+            .unwrap();
+        assert_eq!(capped, b"012345");
+
+        let stat = drivers::stat_entry(&state, &source, "runs/1/log.txt")
+            .await
+            .unwrap();
+        assert!(stat.exists);
+        assert_eq!(stat.size, 16);
+
+        let downloaded = drivers::download_stream(&state, &source, "runs/1/stream.bin", false)
+            .await
+            .unwrap();
+        assert_eq!(downloaded.content_length, Some(18));
+        let downloaded_bytes = to_bytes(downloaded.body, 1024).await.unwrap();
+        assert_eq!(&downloaded_bytes[..], b"streamed-from-disk");
+
+        let zip_download = drivers::download_stream(&state, &source, "runs/1", true)
+            .await
+            .unwrap();
+        assert_eq!(zip_download.content_type, "application/zip");
+        assert_eq!(zip_download.file_name, "1.zip");
+
+        let listing = drivers::list_directory(&state, &source, "", "").await.unwrap();
+        assert_eq!(listing.entries.len(), 2);
+
+        drivers::move_entry(&state, &source, "runs/1/log.txt", "runs/1/renamed.txt")
+            .await
+            .unwrap();
+        assert_eq!(
+            drivers::read_text(&state, &source, "runs/1/renamed.txt")
+                .await
+                .unwrap(),
+            "0123456789abcdef"
+        );
+
+        drivers::delete_entry(&state, &source, "runs/1/renamed.txt")
+            .await
+            .unwrap();
+        let after_delete = drivers::stat_entry(&state, &source, "runs/1/renamed.txt")
+            .await
+            .unwrap();
+        assert!(!after_delete.exists);
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn validates_sftp_configuration_cleanup_params_and_storage_permissions() {
+        assert!(drivers::sftp::is_private_key_secret(
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----"
+        ));
+        assert!(!drivers::sftp::is_private_key_secret("plain-password"));
+        assert!(validate_source_fields("sftp", "", "", 22, "/").is_err());
+        assert!(validate_source_fields("sftp", "", "10.0.0.1", 0, "/").is_err());
+        assert!(validate_source_fields("sftp", "", "10.0.0.1", 70000, "/").is_err());
+        assert!(validate_source_fields("sftp", "", "10.0.0.1", 22, "/a/../b").is_err());
+        assert!(validate_source_fields("sftp", "", "10.0.0.1", 22, "/data/files").is_ok());
+
+        let temp_directory = TemporaryDirectory::new("sftp-and-cleanup");
+        let state = create_test_state(temp_directory.path.clone(), "tok-secret-123");
+        let mut sftp_source = create_local_source(&temp_directory.path, "");
+        sftp_source.driver = "sftp".to_string();
+        sftp_source.host = "127.0.0.1".to_string();
+        assert_eq!(
+            drivers::sftp::download_stream(&state, &sftp_source, "folder", true)
+                .await
+                .err()
+                .map(|(status, _)| status),
+            Some(StatusCode::BAD_REQUEST)
+        );
+
+        let mut readonly_source = create_local_source(&temp_directory.path, "");
+        readonly_source.allow_write = false;
+        readonly_source.allow_delete = false;
+        assert_eq!(
+            storage_service::execute_storage_source_method(
+                &state,
+                &readonly_source,
+                "write_text",
+                &json!({ "relative_path": "a.txt", "content": "x" })
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        let delete_ignored = storage_service::execute_storage_source_method(
+            &state,
+            &readonly_source,
+            "delete",
+            &json!({ "relative_path": "a.txt" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(delete_ignored["deleted"], json!(false));
+
+        let router = build_router(state);
+        let unknown_provider = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/_internal/cleanup/preview")
+                    .header("content-type", "application/json")
+                    .header("x-tasknexus-plugin-token", "tok-secret-123")
+                    .body(Body::from(r#"{"provider_key":"unknown"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unknown_provider.status(), StatusCode::NOT_FOUND);
+
+        let bad_retention = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/_internal/cleanup/run")
+                    .header("content-type", "application/json")
+                    .header("x-tasknexus-plugin-token", "tok-secret-123")
+                    .body(Body::from(r#"{"provider_key":"audit_logs","retention_days":0}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_retention.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn supports_recursive_search_dir_size_zero_and_streaming_zip() {
+        let root_temp = TemporaryDirectory::new("local-features");
+        drivers::local::create_directory(&root_temp.path, "alpha/nested").unwrap();
+        drivers::local::upload_bytes(&root_temp.path, "alpha/nested/report.txt", b"hello zip")
+            .await
+            .unwrap();
+        drivers::local::upload_bytes(&root_temp.path, "alpha/summary.json", b"{\"ok\":true}")
+            .await
+            .unwrap();
+
+        let root_listing = drivers::local::list_directory(&root_temp.path, "", "", "").unwrap();
+        assert_eq!(root_listing.entries.len(), 1);
+        assert!(root_listing.entries[0].is_dir);
+        assert_eq!(root_listing.entries[0].size, 0);
+        assert_eq!(root_listing.entries[0].public_url, "");
+        assert_eq!(root_listing.capabilities["allow_archive"], json!(true));
+
+        let search_listing =
+            drivers::local::list_directory(&root_temp.path, "", "", "report").unwrap();
+        assert_eq!(search_listing.entries.len(), 1);
+        assert_eq!(search_listing.entries[0].name, "alpha/nested/report.txt");
+        assert_eq!(search_listing.entries[0].path, "alpha/nested/report.txt");
+
+        let zip_stream = drivers::local::download_stream(&root_temp.path, "alpha", true)
+            .await
+            .unwrap();
+        assert_eq!(zip_stream.content_type, "application/zip");
+        assert_eq!(zip_stream.file_name, "alpha.zip");
+        let zip_bytes = to_bytes(zip_stream.body, 1024 * 1024).await.unwrap();
+        let mut archive = ZipArchive::new(Cursor::new(zip_bytes)).unwrap();
+        let mut names = Vec::new();
+        for index in 0..archive.len() {
+            names.push(archive.by_index(index).unwrap().name().to_string());
+        }
+        names.sort();
+        assert_eq!(names, vec!["nested/report.txt", "summary.json"]);
+    }
+
+    #[tokio::test]
+    async fn executes_all_file_center_storage_service_methods() {
+        let root_temp = TemporaryDirectory::new("storage-service");
+        let external_temp = TemporaryDirectory::new("storage-external");
+        let state = create_test_state(root_temp.path.clone(), "internal-secret");
+        let local_source = create_local_source(&root_temp.path, "http://dl.gem.io");
+        let dufs_source = create_dufs_source("http://dl.gem.io/", "http://dl.gem.io");
+
+        let mkdir_res = storage_service::execute_storage_source_method(
+            &state,
+            &local_source,
+            "mkdir",
+            &json!({ "path": "autotest/runs/1" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(mkdir_res["ok"], json!(true));
+
+        let saved_bytes = storage_service::execute_storage_source_method(
+            &state,
+            &local_source,
+            "save_bytes",
+            &json!({
+                "relative_path": "autotest/runs/1/hello.bin",
+                "content_base64": BASE64_STANDARD.encode(b"binary-data")
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved_bytes["size_bytes"], json!(11));
+        assert_eq!(
+            saved_bytes["public_url"],
+            json!("http://dl.gem.io/autotest/runs/1/hello.bin")
+        );
+
+        let read_back = storage_service::execute_storage_source_method(
+            &state,
+            &local_source,
+            "read_bytes",
+            &json!({ "relative_path": "autotest/runs/1/hello.bin" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            BASE64_STANDARD
+                .decode(read_back["content_base64"].as_str().unwrap())
+                .unwrap(),
+            b"binary-data"
+        );
+
+        let written_text = storage_service::execute_storage_source_method(
+            &state,
+            &local_source,
+            "write_text",
+            &json!({
+                "relative_path": "autotest/runs/1/note.txt",
+                "content": "hello text"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(written_text["size_bytes"], json!(10));
+
+        let read_text_res = storage_service::execute_storage_source_method(
+            &state,
+            &local_source,
+            "read_text",
+            &json!({ "relative_path": "autotest/runs/1/note.txt" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(read_text_res["content"], json!("hello text"));
+
+        let source_file = external_temp.path.join("upload.dat");
+        fs::write(&source_file, b"from-disk-file").unwrap();
+        let saved_file = storage_service::execute_storage_source_method(
+            &state,
+            &local_source,
+            "save_file_path",
+            &json!({
+                "relative_path": "autotest/runs/1/copied.dat",
+                "local_file_path": source_file.to_string_lossy()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved_file["size_bytes"], json!(14));
+
+        let saved_stream = storage_service::execute_storage_source_method(
+            &state,
+            &local_source,
+            "save_stream",
+            &json!({
+                "relative_path": "autotest/runs/1/streamed.dat",
+                "chunks_base64": [
+                    BASE64_STANDARD.encode(b"part1-"),
+                    BASE64_STANDARD.encode(b"part2")
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved_stream["size_bytes"], json!(11));
+
+        let opened_stream = storage_service::execute_storage_source_method(
+            &state,
+            &local_source,
+            "open_stream",
+            &json!({ "relative_path": "autotest/runs/1/streamed.dat" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(opened_stream["content_length"], json!(11));
+        assert_eq!(
+            BASE64_STANDARD
+                .decode(opened_stream["content_base64"].as_str().unwrap())
+                .unwrap(),
+            b"part1-part2"
+        );
+
+        let stat_res = storage_service::execute_storage_source_method(
+            &state,
+            &local_source,
+            "stat",
+            &json!({ "relative_path": "autotest/runs/1/streamed.dat" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stat_res["exists"], json!(true));
+        assert_eq!(stat_res["size"], json!(11));
+
+        let list_res = storage_service::execute_storage_source_method(
+            &state,
+            &local_source,
+            "list",
+            &json!({ "path": "autotest/runs/1" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(list_res["entries"].as_array().unwrap().len(), 4);
+
+        let url_res = storage_service::execute_storage_source_method(
+            &state,
+            &local_source,
+            "get_url",
+            &json!({ "relative_path": "autotest/runs/1/note.txt" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            url_res["public_url"],
+            json!("http://dl.gem.io/autotest/runs/1/note.txt")
+        );
+
+        let link_res = storage_service::execute_storage_source_method(
+            &state,
+            &local_source,
+            "get_browser_link",
+            &json!({ "relative_path": "autotest/runs/1/note.txt" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            link_res["url"],
+            json!("/file-center?source=local-test&path=autotest/runs/1")
+        );
+
+        let local_direct = storage_service::execute_storage_source_method(
+            &state,
+            &local_source,
+            "get_direct_upload_target",
+            &json!({ "relative_path": "autotest/runs/1/a.bin" }),
+        )
+        .await
+        .unwrap();
+        assert!(local_direct.is_null());
+
+        let dufs_direct = storage_service::execute_storage_source_method(
+            &state,
+            &dufs_source,
+            "get_direct_upload_target",
+            &json!({ "relative_path": "autotest/runs/7/a.html" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            dufs_direct["upload_url"],
+            json!("http://dl.gem.io/autotest/runs/7/a.html")
+        );
+        assert_eq!(dufs_direct["method"], json!("PUT"));
+
+        let move_res = storage_service::execute_storage_source_method(
+            &state,
+            &local_source,
+            "move",
+            &json!({
+                "source_path": "autotest/runs/1/note.txt",
+                "target_path": "autotest/runs/1/renamed.txt"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(move_res["ok"], json!(true));
+
+        let delete_res = storage_service::execute_storage_source_method(
+            &state,
+            &local_source,
+            "delete",
+            &json!({ "relative_path": "autotest/runs/1/renamed.txt" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(delete_res["deleted"], json!(true));
+
+        let missing_stat = storage_service::execute_storage_source_method(
+            &state,
+            &local_source,
+            "head",
+            &json!({ "relative_path": "autotest/runs/1/renamed.txt" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(missing_stat["exists"], json!(false));
+    }
+
+    #[tokio::test]
+    async fn enforces_fail_closed_http_and_internal_auth() {
+        let temp_dir = TemporaryDirectory::new("router-auth");
+        let state = create_test_state(temp_dir.path.clone(), "tok-secret-123");
+        let router = build_router(state);
+
+        let health_response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/_internal/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(health_response.status(), StatusCode::OK);
+
+        let unauthed_sources = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/file-center/sources")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthed_sources.status(), StatusCode::UNAUTHORIZED);
+
+        let unauthed_manifest = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/_internal/manifest")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthed_manifest.status(), StatusCode::UNAUTHORIZED);
+
+        let unauthed_cleanup = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/_internal/cleanup/providers")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthed_cleanup.status(), StatusCode::UNAUTHORIZED);
+
+        let authed_cleanup = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/_internal/cleanup/providers")
+                    .header("x-tasknexus-plugin-token", "tok-secret-123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authed_cleanup.status(), StatusCode::OK);
+        let cleanup_body = to_bytes(authed_cleanup.into_body(), 64 * 1024).await.unwrap();
+        let cleanup_json: Value = serde_json::from_slice(&cleanup_body).unwrap();
+        assert_eq!(cleanup_json["providers"][0]["key"], json!("audit_logs"));
+
+        let unauthed_mcp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/_internal/mcp/file_center_get_url/call")
+                    .header("content-type", "application/json")
+                    .header("x-tasknexus-plugin-token", "tok-secret-123")
+                    .body(Body::from(r#"{"arguments":{"path":"a.txt"}}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthed_mcp.status(), StatusCode::UNAUTHORIZED);
+
+        let bad_token_service = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/_internal/services/file_center.storage/call")
+                    .header("content-type", "application/json")
+                    .header("x-tasknexus-plugin-token", "wrong-token")
+                    .body(Body::from(r#"{"method":"list_sources","payload":{}}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_token_service.status(), StatusCode::UNAUTHORIZED);
+
+        let browser_link_service = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/_internal/services/file_center.storage/call")
+                    .header("content-type", "application/json")
+                    .header("x-tasknexus-plugin-token", "tok-secret-123")
+                    .body(Body::from(
+                        r#"{"method":"get_browser_link","payload":{"source_slug":"dl-gem-io","relative_path":"autotest/runs/7/a.html"}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(browser_link_service.status(), StatusCode::OK);
+        let link_body = to_bytes(browser_link_service.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let link_json: Value = serde_json::from_slice(&link_body).unwrap();
+        assert_eq!(
+            link_json["url"],
+            json!("/file-center?source=dl-gem-io&path=autotest/runs/7")
+        );
+    }
+
+    #[test]
+    fn serializes_source_manifest_and_sftp_paths() {
         let now = Utc::now();
         let source = FileSourceRow {
             id: 1,
@@ -2611,6 +3362,22 @@ mod tests {
         assert_eq!(payload["has_secret"], json!(true));
         assert!(payload.get("encrypted_secret").is_none());
         assert!(payload.get("secret").is_none());
+
+        assert_eq!(
+            drivers::sftp::build_sftp_remote_path("/data/files", "sub/a.txt").unwrap(),
+            "/data/files/sub/a.txt"
+        );
+        assert_eq!(
+            drivers::sftp::build_sftp_remote_path("/", "a.txt").unwrap(),
+            "/a.txt"
+        );
+        assert!(drivers::sftp::build_sftp_remote_path("/data/../etc", "a.txt").is_err());
+
+        let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        assert_eq!(manifest["permission_groups"][0]["key"], json!("file_center"));
+        assert_eq!(manifest["cleanup_providers"][0]["key"], json!("audit_logs"));
+        assert!(manifest["mcp_tools"][0]["input_schema"]["properties"].is_object());
+        assert!(manifest["components"][0]["inputs_schema"]["properties"].is_object());
     }
 
     #[test]
@@ -2637,5 +3404,9 @@ mod tests {
         assert_eq!(pagination["total_pages"], json!(3));
         assert_eq!(pagination["has_next"], json!(true));
         assert_eq!(pagination["has_previous"], json!(true));
+
+        assert!(parse_positive_int(Some("0"), 1, "页码").is_err());
+        assert!(parse_positive_int(Some("abc"), 50, "每页条数").is_err());
+        assert_eq!(parse_positive_int(Some("3"), 1, "页码").unwrap(), 3);
     }
 }
