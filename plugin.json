@@ -1,7 +1,7 @@
 {
   "id": "file_center",
   "name": "文件中心",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "局域网文件服务器统一管理与存储底座：支持 dufs/WebDAV（如 dl.gem.io）、SFTP 与本地目录多源管理，提供浏览、搜索、上传、下载、打包、在线编辑、重命名与删除及审计日志，并向自动化测试等插件提供 file_center.storage 跨插件存储服务。",
   "author": "TaskNexus",
   "homepage": "https://github.com/TaskNexus/tasknexus-plugin-file-center",
@@ -20,12 +20,78 @@
     "entry": "tasknexus_file_center.plugin:FileCenterPlugin",
     "app_label": "file_center",
     "python_path": "backend",
-    "requirements": "backend/requirements.txt"
+    "requirements": "backend/requirements.txt",
+    "binary": "bin/tasknexus-plugin-file-center-worker"
   },
   "frontend": {
     "entry": "frontend/dist/index.js",
     "styles": [
       "frontend/dist/style.css"
     ]
-  }
+  },
+  "runtime": "http_worker",
+  "permissions": {
+    "file_center.view": "REPORTER",
+    "file_center.write": "DEVELOPER",
+    "file_center.delete": "MAINTAINER",
+    "file_center.manage": "OWNER"
+  },
+  "services": [
+    "file_center.storage"
+  ],
+  "api_mounts": [
+    "/api/file-center"
+  ],
+  "components": [
+    {
+      "code": "file_center_upload",
+      "name": "上传文件到文件中心",
+      "category": "工具",
+      "version": "1.0.0",
+      "description": "将文本或产物写入指定文件源"
+    },
+    {
+      "code": "file_center_download",
+      "name": "从文件中心读取文件",
+      "category": "工具",
+      "version": "1.0.0",
+      "description": "按相对路径读取文件中心产物"
+    },
+    {
+      "code": "file_center_list",
+      "name": "列举文件中心目录",
+      "category": "工具",
+      "version": "1.0.0",
+      "description": "列出指定目录下的文件与子目录"
+    }
+  ],
+  "mcp_tools": [
+    {
+      "name": "file_center_list",
+      "description": "列出文件中心指定目录的文件和子目录",
+      "input_schema": {
+        "type": "object"
+      }
+    },
+    {
+      "name": "file_center_read_text",
+      "description": "读取文件中心指定文本文件的内容",
+      "input_schema": {
+        "type": "object",
+        "required": [
+          "path"
+        ]
+      }
+    },
+    {
+      "name": "file_center_get_url",
+      "description": "获取文件中心指定路径的公开下载链接",
+      "input_schema": {
+        "type": "object",
+        "required": [
+          "path"
+        ]
+      }
+    }
+  ]
 }
