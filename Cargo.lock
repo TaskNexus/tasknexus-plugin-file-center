@@ -3128,7 +3128,7 @@ dependencies = [
 
 [[package]]
 name = "tasknexus-plugin-file-center"
-version = "1.2.4"
+version = "1.2.5"
 dependencies = [
  "axum",
  "base64 0.22.1",
